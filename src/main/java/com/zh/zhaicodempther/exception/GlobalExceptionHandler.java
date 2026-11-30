@@ -5,6 +5,7 @@ import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
@@ -16,6 +17,8 @@ import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.stream.Collectors;
@@ -78,12 +81,22 @@ public class GlobalExceptionHandler {
      */
     @ExceptionHandler({
             MissingServletRequestParameterException.class,
+            MissingServletRequestPartException.class,
             MethodArgumentTypeMismatchException.class,
             HttpMessageNotReadableException.class
     })
     public ResponseEntity<Result<Void>> handleBadRequest(Exception e) {
         log.warn("请求参数异常: {}", e.getMessage());
         return buildBadRequest(e.getMessage());
+    }
+
+    /**
+     * 容器在进入上传方法前拒绝超限文件时，也返回统一的参数错误。
+     */
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<Result<Void>> handleUploadSizeExceeded(MaxUploadSizeExceededException e) {
+        log.warn("上传请求超过大小限制: {}", e.getMessage());
+        return buildBadRequest("图片大小不能超过 5MB，上传请求总大小不能超过 6MB");
     }
 
     /**
@@ -173,6 +186,7 @@ public class GlobalExceptionHandler {
     // 返回ResponseEntity，如果解析的status为null则使用BAD_REQUEST作为默认状态
         return ResponseEntity
                 .status(status != null ? status : HttpStatus.BAD_REQUEST)
+                .contentType(MediaType.APPLICATION_JSON)
                 .body(Result.fail(code, message));  // 设置响应体为Result.fail对象
     }
 }

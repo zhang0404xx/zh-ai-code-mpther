@@ -3,7 +3,7 @@
 > 本文件说明项目目录结构、各文件职责、类与 Bean 的职责边界，以及配置项与对外端点。
 > **维护约定**：新增/删除/重命名文件、新增类或 Bean、调整配置项与端点时，同步更新本文件，并在 [changelog.md](changelog.md) 记录变更；若有功能 / 链路新增，同步更新 [project-guide.md](project-guide.md)（无新增则不改）。
 >
-> 最后更新：2026-11-25
+> 最后更新：2026-11-30
 
 ## 一、技术栈
 
@@ -66,10 +66,12 @@ zh-ai-code-mpther
 │   │   ├── JsonConfig.java              # 全局 JSON 配置（Long 序列化为字符串）
 │   │   └── Knife4jConfig.java          # 接口文档配置
 │   ├── controller/
-│   │   ├── AppController.java          # 应用业务接口（用户 6 个 + 管理员 4 个，均返回 Result）
+│   │   ├── AppController.java          # 应用管理、SSE 生成与部署（用户 8 个 + 管理员 4 个）
 │   │   ├── ChatHistoryController.java  # 会话历史 CRUD 接口（生成）
 │   │   ├── DemoController.java         # 分页/删除/异常示例接口
+│   │   ├── FileController.java         # 图片上传与公开访问（/file/upload、/file/images/{filename}）
 │   │   ├── HealthController.java       # 健康检查接口
+│   │   ├── StaticResourceController.java # 生成网站静态资源预览（/static/{deployKey}/**）
 │   │   ├── UserController.java         # 用户 CRUD 接口（生成，路径 /user）
 │   │   └── UsersController.java        # 用户分页示例接口（路径 /users）
 │   ├── mapper/
@@ -79,11 +81,12 @@ zh-ai-code-mpther
 │   ├── service/
 │   │   ├── AppService.java             # 应用服务接口
 │   │   ├── ChatHistoryService.java     # 会话历史服务接口
+│   │   ├── FileUploadService.java      # 图片校验及本地存储（@Service）
 │   │   ├── UserService.java            # 用户服务接口
 │   │   └── impl/                       # 三个 ServiceImpl（继承 ServiceImpl<Mapper, Entity>）
 │   ├── model/
 │   │   ├── UserVO.java                 # 用户视图对象（示例）
-│   │   ├── dto/                        # 请求对象（含 AppAddRequest / AppUpdateRequest / AppAdminUpdateRequest / AppQueryRequest）
+│   │   ├── dto/                        # 请求对象（app/ 含 AppAddRequest / AppUpdateRequest / AppAdminUpdateRequest / AppQueryRequest / AppDeployRequest）
 │   │   ├── vo/                         # 视图对象（含 AppVo）
 │   │   └── entity/                     # 实体（App / ChatHistory / User）
 │   ├── exception/
@@ -100,6 +103,8 @@ zh-ai-code-mpther
     ├── core/AiCodeGeneratorFacadeTest.java # 门面端到端测试（同步 / 流式生成 + 落盘，真实调用 DeepSeek）
     ├── core/AiCodeGeneratorFacadeSaveTest.java   # 门面同步单元测试（Mock AI 服务，校验保存执行器落盘 / 空结果 / 空类型）
     ├── core/AiCodeGeneratorFacadeStreamTest.java # 门面流式单元测试（Mock AI 服务，校验透传 / 解析落盘 / 异常）
+    ├── controller/FileUploadAndAppUpdateTest.java # 上传 URL → 图片访问 → 封面更新，20 个隔离用例
+    ├── service/impl/AppServiceImplDeployTest.java # HTTP 部署与服务测试（Mock 登录和数据库，真实复制隔离文件）
     └── ai/AiCodeGeneratorServiceTest.java  # AI 生成测试（真实调用 DeepSeek）
 ```
 
@@ -195,12 +200,14 @@ zh-ai-code-mpther
 | `MethodArgumentNotValidException`（`@RequestBody` + `@Valid`） | 40000 + `字段: 提示` | 无 |
 | `BindException`（表单/Query 对象绑定） | 40000 | 无 |
 | `ConstraintViolationException`（`@RequestParam`/`@PathVariable` 校验） | 40000 | 无 |
-| `MissingServletRequestParameterException` / `MethodArgumentTypeMismatchException` / `HttpMessageNotReadableException` | 40000 | `warn` |
+| `MissingServletRequestParameterException` / `MissingServletRequestPartException` / `MethodArgumentTypeMismatchException` / `HttpMessageNotReadableException` | 40000 | `warn` |
+| `MaxUploadSizeExceededException` | 40000，图片最大 5MB / 请求最大 6MB | `warn` |
 | `HttpRequestMethodNotSupportedException` | 40500 | `warn` |
 | `HttpMediaTypeNotSupportedException` | 41500 | `warn` |
 | `NoResourceFoundException` | 40400 | `warn` |
 | `Exception`（兜底） | 50000，堆栈只进日志 | `error` |
 
+- **响应格式**：`build` 显式设置 `application/json`，避免 SSE 接口流开始前的参数 / 鉴权异常受 `text/event-stream` 协商影响而无法写出 `Result`（P-29）；流已开始后不能切换为 JSON 响应。
 - **注意**：表内为业务码；受 P-16 影响，当前所有分支的 HTTP 状态均为 400
 - **注意**：兜底分支对外只返回通用文案，不泄露堆栈与内部实现细节
 
@@ -317,7 +324,7 @@ zh-ai-code-mpther
 - **序列化**：构造器注入 Jackson 3 `tools.jackson.databind.ObjectMapper`，与接口响应一致；失败时退化为 `toString`（不用 Hutool，见
   pitfalls P-23）
 - **注意**：依赖 `spring-boot-starter-aspectj`；`private` 方法不会被拦截（当前 `HealthController#check` 无日志）；返回大列表的接口会
-  增加序列化开销，必要时可调低日志级别或缩小切入点
+  增加序列化开销，必要时可调低日志级别或缩小切入点；`ResponseEntity<Resource>`（如 3.26 静态资源）只记录状态与资源描述，不序列化文件内容
 - **顺序**：`@Order(1)`，包在 `AuthCheckAspect` 外层，鉴权失败也会输出 `warn` 日志
 
 ### 3.18 `AuthCheck`（注解）与 `AuthCheckAspect`（`@Aspect` + `@Component` + `@Order(2)`）
@@ -346,7 +353,7 @@ zh-ai-code-mpther
 - **工厂**：注入 starter 自动装配的 `ChatModel`（`chat-model.*`）与 `StreamingChatModel`（`streaming-chat-model.*`），
   `@Bean aiCodeGeneratorService()` 用 `AiServices.builder(...).chatModel(chatModel).streamingChatModel(streamingChatModel).build()`
   生成接口代理，按方法返回类型选用模型；业务中直接 `@Resource AiCodeGeneratorService` 使用
-- **流式前提**：返回 `Flux<String>` 需 `langchain4j-reactor` 依赖；流式方法暂无调用方（仅测试类），结果未落盘
+- **流式前提**：返回 `Flux<String>` 需 `langchain4j-reactor` 依赖；SSE Controller → AppService → 门面调用流式方法，流正常结束后解析并落盘
 - **注意**：`@SystemMessage` 必须用 `fromResource` 指定文件路径，写成 `value` 会把路径字符串当提示词原文（见 pitfalls P-24）；
   接口未标 `@AiService`，避免与工厂重复注册；未配置 `api-key` 时无 `ChatModel` Bean，工厂会导致启动失败
 
@@ -372,12 +379,13 @@ zh-ai-code-mpther
 
 | 类 / 方法 | 作用 |
 |---|---|
-| `CodeFileSaverTemplate<T>#saveCode(T)`（`public final`） | 模板方法：`validateInput`（默认非空，`BAD_REQUEST`）→ `buildUniqueDir` → `saveFiles` |
-| `CodeFileSaverTemplate#buildUniqueDir()`（`protected final`） | 创建 `{根目录}/{bizType}_{雪花ID}`，`bizType` 为 `getCodeType().getValue()` |
+| `CodeFileSaverTemplate<T>#saveCode(T, Long appId)`（`public final`） | 模板方法：`validateInput`（默认非空，`BAD_REQUEST`）→ `buildUniqueDir(appId)` → `saveFiles` |
+| `CodeFileSaverTemplate#buildUniqueDir(Long appId)`（`protected final`） | 创建或复用 `{根目录}/{bizType}_{appId}`，`bizType` 为 `getCodeType().getValue()`；`appId` 为空抛 `BAD_REQUEST` |
 | `CodeFileSaverTemplate#writeToFile(dirPath, filename, content)`（`protected final`） | Hutool `FileUtil.writeString`，UTF-8，`null` 内容写空文件 |
+| `HtmlCodeHandler#validateInput` / `MultiFileCodeHandler#validateInput` | 在默认非空校验后要求 `htmlCode` 非空白，否则抛 `BUSINESS_ERROR`「HTML 代码为空，跳过保存」，不写文件（见 pitfalls P-28） |
 | `HtmlCodeHandler#saveFiles` | `HTML`，写 `index.html` |
 | `MultiFileCodeHandler#saveFiles` | `MULTI_FILE`，写 `index.html` / `style.css` / `script.js` |
-| `CodeFileSaverExecutor.executeSaver(Object, CodeGenTypeEnum)` | 按类型选保存器；类型为 `null` / `VUE_PROJECT` 抛 `BAD_REQUEST`；结果类型与枚举不符时抛 `ClassCastException` |
+| `CodeFileSaverExecutor.executeSaver(Object, CodeGenTypeEnum, Long appId)` | 按类型选保存器并透传 `appId`；类型为 `null` / `VUE_PROJECT` 抛 `BAD_REQUEST`；结果类型与枚举不符时抛 `ClassCastException` |
 
 - **处理器**：`HtmlCodeHandler` / `MultiFileCodeHandler`（位于 `core/handler/`）均为 `extends CodeFileSaverTemplate<T> implements CodeParser<T>`，同一类型的解析与保存在同一文件
 - **包划分**：`core/parser/` 放解析接口与解析执行器，`core/saver/` 放保存模板与保存执行器，`core/handler/` 放具体实现；
@@ -386,28 +394,28 @@ zh-ai-code-mpther
 - **扩展**：新类型 = 新增一个 `XxxCodeHandler`（实现 `parseCode` / `getCodeType` / `saveFiles`），并在两个执行器的 `switch` 加分支
 - **根目录**：`AppConstant.CODE_OUTPUT_ROOT_DIR` = `System.getProperty("user.dir") + "/tmp/code_output"`，随启动目录变化；`tmp` 已被
   `.gitignore` 忽略
-- **注意**：多文件名需与 `codegen-multi-file-system-prompt.txt` 中 `<link>` / `<script>` 引用一致；调用方为 3.22 门面类，旧目录不会自动清理
+- **注意**：多文件名需与 `codegen-multi-file-system-prompt.txt` 中 `<link>` / `<script>` 引用一致；调用方为 3.22 门面类；同一应用同一类型重复生成会覆盖同名文件，旧目录不会自动清理；`htmlCode` 为空时跳过保存、保留旧文件，css / js 缺失仍写空文件
 
 ### 3.22 `AiCodeGeneratorFacade`（代码生成门面）
 
 - **路径**：`core/AiCodeGeneratorFacade.java`
-- **职责**：门面模式，组合 `AiCodeGeneratorService`（3.19，生成）、`CodeParserExecutor`（3.23，解析）与 `CodeFileSaverExecutor`（3.21，落盘），调用方只需传提示词和类型
+- **职责**：门面模式，组合 `AiCodeGeneratorService`（3.19，生成）、`CodeParserExecutor`（3.23，解析）与 `CodeFileSaverExecutor`（3.21，落盘），调用方传提示词、类型和应用 ID
 - **注册方式**：`@Service`，`@Resource` 注入 `AiCodeGeneratorService` 代理 Bean
 
 | 方法 | 可见性 | 作用 |
 |---|---|---|
-| `generateAndSaveCode(String userMessage, CodeGenTypeEnum)` | `public` | 统一入口，按类型分发，返回保存目录 `File` |
-| `generateAndSaveHtmlCode(String)` | `private` | `generateHtmlCode` → `CodeFileSaverExecutor.executeSaver(result, HTML)` |
-| `generateAndSaveMultiFileCode(String)` | `private` | `generateMultiFileCode` → `CodeFileSaverExecutor.executeSaver(result, MULTI_FILE)` |
-| `generateAndSaveCodeStream(String userMessage, CodeGenTypeEnum)` | `public` | 流式统一入口：按类型选 `generate*CodeStream`（`Supplier`，订阅时才调用），返回 `Flux<String>`（模型原始文本片段） |
-| `processCodeStream(Flux<String>, CodeGenTypeEnum)` | `private` | 通用流处理：拼接片段，流结束后 `CodeParserExecutor` → `CodeFileSaverExecutor` |
+| `generateAndSaveCode(String userMessage, CodeGenTypeEnum, Long appId)` | `public` | 统一入口，按类型分发并透传 `appId`，返回保存目录 `File` |
+| `generateAndSaveHtmlCode(String, Long appId)` | `private` | `generateHtmlCode` → `CodeFileSaverExecutor.executeSaver(result, HTML, appId)` |
+| `generateAndSaveMultiFileCode(String, Long appId)` | `private` | `generateMultiFileCode` → `CodeFileSaverExecutor.executeSaver(result, MULTI_FILE, appId)` |
+| `generateAndSaveCodeStream(String userMessage, CodeGenTypeEnum, Long appId)` | `public` | 流式统一入口：按类型选 `generate*CodeStream`（`Supplier`，订阅时才调用），返回 `Flux<String>`（模型原始文本片段） |
+| `processCodeStream(Flux<String>, CodeGenTypeEnum, Long appId)` | `private` | 通用流处理：拼接片段，流结束后 `CodeParserExecutor` → `CodeFileSaverExecutor`，保存时透传 `appId` |
 
-- **异常**：类型为 `null` → `BizException(BAD_REQUEST, "生成类型为空")`；`VUE_PROJECT` → `BAD_REQUEST`「不支持的生成类型」（同步 / 流式一致，
-  流式在调用时直接抛出，不经 `Flux`）
+- **异常**：类型为 `null` → `BizException(BAD_REQUEST, "生成类型为空")`；`appId` 为 `null` → `BAD_REQUEST`「应用 ID 为空」；`VUE_PROJECT` → `BAD_REQUEST`「不支持的生成类型」（同步 / 流式一致，
+  流式在调用时直接抛出，不经 `Flux`；参数无效时不调用模型）
 - **流式机制**：`Flux.defer` 内新建 `StringBuilder`，`doOnNext` 拼接片段，`doOnComplete` 解析并落盘；落盘在流结束时触发，不订阅则不调用模型；
   解析 / 保存异常被 `catch` 后记 `error` 日志，不传给订阅方
-- **注意**：同步调用阻塞（实测多文件约 10 s）；暂无 HTTP 接口调用，仅测试类使用
-- **测试**：`AiCodeGeneratorFacadeTest` 真实调用 DeepSeek；`AiCodeGeneratorFacadeSaveTest` / `AiCodeGeneratorFacadeStreamTest` 用 Mockito 分别模拟同步结构化结果与流式片段，不依赖模型与 api-key
+- **注意**：同步调用阻塞（实测多文件约 10 s）；流式入口由 `AppService#chatToGenCode` 接入 `GET /api/app/chat/gen/code` SSE 接口
+- **测试**：`AiCodeGeneratorFacadeTest` 真实调用 DeepSeek；`AiCodeGeneratorFacadeSaveTest` / `AiCodeGeneratorFacadeStreamTest` 用 Mockito 分别模拟同步结构化结果与流式片段，分别 7 / 9 例，不依赖模型与 api-key；验证 `{bizType}_{appId}` 目录名、同应用重复保存覆盖文件、无 HTML 代码时保留旧文件及空 `appId` 在调用模型前报错，测试 ID 每例生成以隔离已有目录
 
 ### 3.23 代码解析器（`core/parser/CodeParser` + `*CodeHandler`，策略 + 执行器）
 
@@ -419,7 +427,7 @@ zh-ai-code-mpther
 | `CodeParser#extractCode(content, pattern)`（`default`） | 返回首个匹配代码块内容（`trim`），无匹配返回 `null` |
 | `CodeParser#extractDescription(content)`（`default`） | 剥离全部代码块后的剩余文字作为 `description` |
 | `HtmlCodeHandler#parseCode` | 取首个 ```` ```html ```` 块为 `htmlCode`，无该块时整段文本作为 `htmlCode` |
-| `MultiFileCodeHandler#parseCode` | 分别取 ```` ```html ```` / ```` ```css ```` / ```` ```js ````（或 `javascript`）块，缺失字段为 `null`（落盘时写空文件） |
+| `MultiFileCodeHandler#parseCode` | 分别取 ```` ```html ```` / ```` ```css ```` / ```` ```js ````（或 `javascript`）块，缺失字段为 `null`（css / js 落盘时写空文件；`htmlCode` 为 `null` 时不落盘） |
 | `CodeParserExecutor.executeParser(String, CodeGenTypeEnum)` | 按类型选解析器，返回 `Object`；类型为 `null` / `VUE_PROJECT` 抛 `BAD_REQUEST` |
 
 - **注意**：依赖系统提示词要求的代码块语言标记；提示词改为 JSON 输出或改语言标记时需同步调整正则（见 pitfalls P-25 第 1 点）
@@ -427,12 +435,14 @@ zh-ai-code-mpther
 ### 3.24 `AppController`（`@RestController`）与 `AppService` / `AppServiceImpl`
 
 - **路径**：`controller/AppController.java`、`service/AppService.java`、`service/impl/AppServiceImpl.java`
-- **职责**：应用的创建、修改、删除、详情与分页查询；替换了生成器产出的裸 CRUD，均返回 `Result`
+- **职责**：应用管理、对话生成代码与部署；管理接口返回 `Result`，SSE 接口返回 `Flux<ServerSentEvent<String>>`，HTTP 部署接口返回 `Result<String>`（`data` 为访问 URL）
 
 | 接口 | 权限 | 入参 | 返回 | 规则 |
 |---|---|---|---|---|
 | `POST /api/app/add` | `@AuthCheck` | `AppAddRequest`（`initPrompt`） | `Result<Long>` | `initPrompt` 为空 `40000`；`userId` 取当前登录用户 |
-| `PUT /api/app/update` | `@AuthCheck` | `AppUpdateRequest`（`id` / `appName`） | `Result<Boolean>` | 只改 `appName`；不存在 `10001`，非本人 `40300` |
+| `GET /api/app/chat/gen/code` | `@AuthCheck` | 必填 Query：`appId` / `prompt` | `Flux<ServerSentEvent<String>>`（SSE，片段为 `{"d":"..."}`，结束发 `event:done`） | `appId` 必须为正数、`prompt` 非空白；服务校验应用存在且属于当前用户 |
+| `POST /api/app/deploy` | `@AuthCheck` | JSON：`AppDeployRequest`（`appId`） | `Result<String>`（部署 URL） | ID 必须为正数，仅创建者可部署；复用部署服务复制资源并更新部署信息 |
+| `PUT /api/app/update` | `@AuthCheck` | `AppUpdateRequest`（`id` / `appName` / `cover` / `updateTime`） | `Result<Boolean>` | 至少提供一个更新字段，支持仅封面更新；不存在 `10001`，非本人 `40300` |
 | `DELETE /api/app/delete/{id}` | `@AuthCheck` | 路径 `id` | `Result<Boolean>` | 同上归属校验；逻辑删除 |
 | `GET /api/app/get/vo/{id}` | `@AuthCheck` | 路径 `id` | `Result<AppVo>` | 不存在 `10001` |
 | `GET /api/app/my/list/page/vo` | `@AuthCheck` | `AppQueryRequest`（仅用 `pageNum` / `pageSize` / `appName`） | `Result<PageResult<AppVo>>` | `pageSize > 20` 返回 `40000`；`userId` 固定为当前用户 |
@@ -448,11 +458,19 @@ zh-ai-code-mpther
 | `getAppVo(App)` | 复制字段并按 `userId` 查创建者，经 `UserService#getUserVo` 脱敏 |
 | `getAppVoList(List<App>)` | `listByIds` 一次查出全部创建者再组装，避免 N+1 |
 | `getQueryWrapper(AppQueryRequest)` | `id` / `codeGenType` / `deployKey` / `priority` / `userId` 用 `eq`，`appName` / `cover` / `initPrompt` 用 `like`；值为空不参与；默认 `createTime` 倒序 |
+| `chatToGenCode(Long appId, String prompt, User loginUser)` | 仅应用创建者可调用；将 `app.codeGenType` 转为枚举，转交门面并返回 `Flux<String>`，由 SSE Controller 调用 |
+| `deployApp(Long appId, User loginUser)` | 仅创建者可部署；复用或生成六位字母数字标识，把生成目录递归复制到 `tmp/code_deploy/{deployKey}/`，更新 `deployKey` / `deployedTime`，返回部署访问 URL |
 
+- **部署规则**：源目录为 `tmp/code_output/{codeGenType}_{appId}/`，必须存在 `index.html`；新标识检查数据库及目录占用（最多 10 次），已有标识校验六位字母数字。重复部署覆盖同名文件、不嵌套源目录、不清理多余旧文件；复制或更新失败抛 `INTERNAL_SERVER_ERROR`，文件与数据库非原子操作，查重不保证多实例并发唯一性。
+- **部署访问前缀**：`AppConstant.CODE_DEPLOY_HOST = http://localhost:8123/api/static/deploy`；修改部署环境的域名、端口或 context-path 时需同步修改此常量。部署测试 `AppServiceImplDeployTest` 共 15 例，登录查询及数据库模拟、文件真实复制；MockMvc 验证 POST 入口、统一异常响应和 GET 部署资源，不加载 AOP，未启动服务或调用模型。
+- **对话生成校验**：无效应用 ID、空白提示词或非法生成类型返回 `BAD_REQUEST`，无登录用户返回 `UNAUTHORIZED`，应用不存在返回 `DATA_NOT_FOUND`，非创建者返回 `FORBIDDEN`。参数绑定先于权限切面，`@AuthCheck` 先于方法体执行；未登录时不会进入方法体校验。
+- **SSE 响应**：正常流使用 `text/event-stream`，不包 `Result`；每个片段以 `JSONUtil` 封装为 `data:{"d":"片段"}`（保留空格 / 换行），流结束追加 `event:done`（空 `data`），前端收到后应主动关闭 `EventSource` 防止自动重连；流开始前的异常由全局处理器返回 JSON `Result`（当前 HTTP 400）。未实现 ChatMemory 或对话历史恢复。
+- **部署请求**：`model/dto/app/AppDeployRequest` 使用 Lombok `@Data`，仅含 `Long appId`（支持字符串或数字绑定）；Controller 校验非空且为正数，取当前登录用户后调用服务。未登录 `40100`、非创建者 `40300`、不存在应用 `10001`、未生成代码 `10003`，当前均以 HTTP 400 + JSON `Result` 返回。
 - **DTO / VO**：`AppQueryRequest extends PageQuery`，可直接以 `@ParameterObject` 绑定 Query 参数；`AppVo` 不含 `editTime` / `isDelete`，
   附带 `UserVo user`
 - **注意**：条件列名全部使用方法引用（`App::getAppName`），走实体 `@Column` 驼峰映射，避免 P-22；未使用 `PageQuery.orderBy`
-- **注意**：用户编辑 / 管理员更新都写入 `editTime = now()`，`updateTime` 由数据库 `on update` 维护
+- **更新时间**：用户编辑 / 管理员更新都写入 `editTime = now()`；用户接口的 `updateTime` 使用请求中的 ISO 8601 时间（`LocalDateTime`），未传则用当前时间；管理员接口仍依赖数据库 `on update` 维护。
+- **封面更新**：上传接口 `data` 直接赋给 `AppUpdateRequest.cover`，长度 ≤ 512；`null` 不修改、空字符串清除封面。仅传 `id + cover` 无需同时传 `appName`；名称若传入不能为空白。没有新增数据库列，实体已有 `cover` / `updateTime`。
 
 ### 3.25 `JsonConfig`（`@Configuration`）
 
@@ -464,6 +482,35 @@ zh-ai-code-mpther
   `ObjectMapper`，日志中的 `Long` 也显示为字符串；`Integer` 等其他数字类型不变
 - **注意**：反序列化不受影响，请求中字符串或数字形式的 id 均可绑定到 `Long`；前端若需对这些字段做数值运算须自行转换
 
+### 3.26 `StaticResourceController`（`@RestController`）
+
+- **路径**：`src/main/java/com/zh/zhaicodempther/controller/StaticResourceController.java`
+- **职责**：预览 AI 生成的网站，`GET /api/static/{deployKey}/**` 映射到 `tmp/code_output/{deployKey}/**`（根目录取 `AppConstant.CODE_OUTPUT_ROOT_DIR`）；
+  `deployKey` 即落盘目录名 `{bizType}_{appId}`，返回 `ResponseEntity<Resource>`，不包 `Result`；无 `@AuthCheck`，任何人可访问
+- **部署访问**：`GET /api/static/deploy/{deployKey}/**` 映射到 `tmp/code_deploy/{deployKey}/**`（根目录取 `CODE_DEPLOY_ROOT_DIR`），标识必须为六位字母数字；与生成预览分开读取，无需登录，返回部署时复制的副本。
+- **路径处理**：从 `HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE` 截取 `deployKey` 之后的部分；两种入口复用私有 `serveResource`，共享目录重定向、默认首页、越界校验及类型推断
+
+| 请求 | 响应 |
+|---|---|
+| `/static/{deployKey}`（无尾 `/`） | 301 重定向到 `/static/{deployKey}/`，保证页面内相对路径按目录解析 |
+| `/static/{deployKey}/` | 返回 `index.html` |
+| `/static/{deployKey}/style.css` 等 | 返回对应文件；`Content-Type` 由 `MediaTypeFactory` 推断，文本类追加 `charset=UTF-8` |
+| `/static/deploy/{deployKey}/`、`/style.css` 等 | 从部署目录读取对应文件；无尾 `/` 同样 301 补齐 |
+| 文件不存在 / 规范化后越出 `{deployKey}` 目录 | 404（空 body） |
+
+- **注意**：404 由控制器直接返回，不走 `GlobalExceptionHandler`，无 JSON `Result`；编码斜杠（`%2F`）会被 Tomcat 先拒绝为 400；
+  生成预览与部署副本均无访问控制；目录、路由及访问前缀契约见 pitfalls P-30
+
+### 3.27 `FileController` 与 `FileUploadService`（图片上传）
+
+- **路径**：`controller/FileController.java`、`service/FileUploadService.java`；均为 Spring Bean，通过构造器注入。
+- **入口**：`POST /api/file/upload`，`multipart/form-data`，字段 `file`，`@AuthCheck` 并显式调用 `UserService#getLoginUser`；返回 `Result<String>`，`data` 为完整图片 URL。调用方将其赋值给 `cover` 再请求 `PUT /api/app/update`。
+- **存储**：`FileUploadService#uploadImage` 限制声明大小与实际读取量 ≤ 5MB；通过 JDK ImageIO 判断真实格式并解码，只支持 PNG / JPEG；解码前限定宽高 ≤ 8192、总像素 ≤ 2000 万。使用 32 位 UUID 文件名加 `.png` / `.jpg`，忽略客户端路径及 MIME，`CREATE_NEW` 写入 `zh.upload.directory`，不覆盖旧图片。
+- **访问**：`GET /api/file/images/{filename}` 无需登录，仅接受服务端格式的文件名；`getImage` 排除符号链接，文件不存在 / 非法名称返回 404（空 body）；正常返回 `ResponseEntity<Resource>`、`image/png` / `image/jpeg` 与 `nosniff`。日志切面复用现有 MultipartFile / Resource 特殊处理。
+- **URL**：`zh.upload.base-url` 空时使用请求域名、端口与 context-path；配置时视为完整访问前缀（含 `/api`），去除尾 `/` 后追加 `/file/images/{filename}`。返回 URL 长度限制为 512，与数据库 `cover` 一致。
+- **边界**：本地目录默认相对于启动工作目录，重启后文件保留但需持久化与备份；多实例需共享存储或改用对象存储。上传与应用更新是两个独立请求，更新失败或封面替换不会自动清理旧图片；没有新增数据库表或 Maven 依赖。
+- **测试**：`controller/FileUploadAndAppUpdateTest` 20 例，Mock 登录和数据库，真实保存 JUnit 临时目录；MockMvc 验证上传 → 图片访问 → 封面更新及参数 / 权限 / 时间 / 失败分支，不加载 AOP 或启动服务。
+
 ## 四、application.yml 配置项
 
 | 配置项 | 值 | 作用 |
@@ -471,6 +518,10 @@ zh-ai-code-mpther
 | `spring.application.name` | `zh-ai-code-mpther` | 应用名 |
 | `spring.jackson.date-format` | `yyyy-MM-dd HH:mm:ss` | 日期序列化格式 |
 | `spring.jackson.time-zone` | `Asia/Shanghai` | 日期序列化时区 |
+| `spring.servlet.multipart.max-file-size` | `5MB` | 单文件容器上传上限，与业务校验一致 |
+| `spring.servlet.multipart.max-request-size` | `6MB` | multipart 请求总大小上限，预留表单开销 |
+| `zh.upload.directory` | `./tmp/uploads` | 图片本地保存目录，相对于启动工作目录 |
+| `zh.upload.base-url` | 空 | 留空取请求访问前缀；反向代理可指定 `https://example.com/api` |
 | `server.port` | `8123` | 服务端口 |
 | `server.servlet.context-path` | `/api` | **所有路径前缀，文档地址也因此带 `/api`** |
 | `springdoc.group-configs[0]` | `group=default`、`paths-to-match=/**`、`packages-to-scan=...controller` | yml 中声明的分组（与 `Knife4jConfig.allApi()` 的「全部接口」分组共存，文档里会看到两个分组） |
@@ -514,6 +565,12 @@ zh-ai-code-mpther
 | 脱敏用户查询        | `GET http://localhost:8123/api/user/get/vo/{id}`、`/api/user/list/page/vo?pageNum=1&pageSize=10`（需登录） |
 | 应用（用户）        | `POST /api/app/add`、`PUT /api/app/update`、`DELETE /api/app/delete/{id}`、`GET /api/app/get/vo/{id}`、`/api/app/my/list/page/vo`、`/api/app/good/list/page/vo`（需登录，分页每页最多 20） |
 | 应用（管理员）       | `DELETE /api/app/admin/delete/{id}`、`PUT /api/app/admin/update`、`GET /api/app/admin/list/page/vo`、`/api/app/admin/get/vo/{id}`（需 admin） |
+| 应用代码生成（SSE） | `GET http://localhost:8123/api/app/chat/gen/code?appId=应用ID&prompt=提示词`（需登录、本人应用；提示词需 URL 编码） |
+| 生成网站预览 | `GET http://localhost:8123/api/static/{bizType}_{appId}/`（如 `/api/static/multi_file_123/`，无需登录） |
+| 应用部署 | `POST http://localhost:8123/api/app/deploy`，body `{"appId":"应用ID"}`（需登录及本人应用，返回 `Result<String>`） |
+| 已部署网站 | `GET http://localhost:8123/api/static/deploy/{deployKey}/`（六位字母数字，无需登录；URL 由部署接口返回） |
+| 图片上传 | `POST http://localhost:8123/api/file/upload`，multipart 字段 `file`（需登录，PNG / JPEG ≤ 5MB，返回 URL） |
+| 上传图片访问 | `GET http://localhost:8123/api/file/images/{filename}`（无需登录，URL 可直接赋给 `cover`） |
 
 ## 六、依赖清单（pom.xml）
 

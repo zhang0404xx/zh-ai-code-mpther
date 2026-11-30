@@ -1,8 +1,11 @@
 package com.zh.zhaicodempther.core.handler;
 
+import cn.hutool.core.util.StrUtil;
 import com.zh.zhaicodempther.ai.model.MultiFileCodeResult;
 import com.zh.zhaicodempther.core.parser.CodeParser;
 import com.zh.zhaicodempther.core.saver.CodeFileSaverTemplate;
+import com.zh.zhaicodempther.exception.ErrorCode;
+import com.zh.zhaicodempther.exception.ThrowUtils;
 import com.zh.zhaicodempther.model.enums.CodeGenTypeEnum;
 
 /**
@@ -24,6 +27,15 @@ public class MultiFileCodeHandler extends CodeFileSaverTemplate<MultiFileCodeRes
         result.setJsCode(extractCode(codeContent, JS_CODE_PATTERN));
         result.setDescription(extractDescription(codeContent));
         return result;
+    }
+
+    /**
+     * html 代码为空时不落盘，避免三个文件被整体清空；css / js 缺失仍写空文件
+     */
+    @Override
+    protected void validateInput(MultiFileCodeResult result) {
+        super.validateInput(result);
+        ThrowUtils.throwIf(StrUtil.isBlank(result.getHtmlCode()), ErrorCode.BUSINESS_ERROR, "HTML 代码为空，跳过保存");
     }
 
     @Override

@@ -12,6 +12,10 @@ spring:
     password: 123456
   profiles:
     active: local
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
 
 server:
   port: 8123
@@ -26,6 +30,11 @@ springdoc:
 
 # 接口文档元信息，由 Knife4jConfig 注入
 zh:
+  # 图片保存目录；base-url 留空时使用请求的域名、端口和 context-path。
+  # 反向代理部署时可指定公网前缀，例如 https://example.com/api。
+  upload:
+    directory: ./tmp/uploads
+    base-url: ''
   api-doc:
     title: zh-ai-code-mpther 接口文档
     description: 基于 Spring Boot + Knife4j 的在线接口文档

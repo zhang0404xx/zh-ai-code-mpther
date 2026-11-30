@@ -35,13 +35,15 @@ public class AiCodeGeneratorFacade {
      *
      * @param userMessage     用户提示词
      * @param codeGenTypeEnum 生成类型
+     * @param appId           应用 ID
      * @return 保存的目录
      */
-    public File generateAndSaveCode(String userMessage, CodeGenTypeEnum codeGenTypeEnum) {
+    public File generateAndSaveCode(String userMessage, CodeGenTypeEnum codeGenTypeEnum, Long appId) {
         ThrowUtils.throwIf(codeGenTypeEnum == null, ErrorCode.BAD_REQUEST, "生成类型为空");
+        ThrowUtils.throwIf(appId == null, ErrorCode.BAD_REQUEST, "应用 ID 为空");
         return switch (codeGenTypeEnum) {
-            case HTML -> generateAndSaveHtmlCode(userMessage);
-            case MULTI_FILE -> generateAndSaveMultiFileCode(userMessage);
+            case HTML -> generateAndSaveHtmlCode(userMessage, appId);
+            case MULTI_FILE -> generateAndSaveMultiFileCode(userMessage, appId);
             default -> throw new BizException(ErrorCode.BAD_REQUEST, "不支持的生成类型：" + codeGenTypeEnum.getValue());
         };
     }
@@ -50,11 +52,12 @@ public class AiCodeGeneratorFacade {
      * 生成 HTML 模式的代码并保存
      *
      * @param userMessage 用户提示词
+     * @param appId       应用 ID
      * @return 保存的目录
      */
-    private File generateAndSaveHtmlCode(String userMessage) {
+    private File generateAndSaveHtmlCode(String userMessage, Long appId) {
         HtmlCodeResult result = aiCodeGeneratorService.generateHtmlCode(userMessage);
-        File dir = CodeFileSaverExecutor.executeSaver(result, CodeGenTypeEnum.HTML);
+        File dir = CodeFileSaverExecutor.executeSaver(result, CodeGenTypeEnum.HTML, appId);
         log.info("HTML 代码已保存：{}", dir.getAbsolutePath());
         return dir;
     }
@@ -63,11 +66,12 @@ public class AiCodeGeneratorFacade {
      * 生成多文件模式的代码并保存
      *
      * @param userMessage 用户提示词
+     * @param appId       应用 ID
      * @return 保存的目录
      */
-    private File generateAndSaveMultiFileCode(String userMessage) {
+    private File generateAndSaveMultiFileCode(String userMessage, Long appId) {
         MultiFileCodeResult result = aiCodeGeneratorService.generateMultiFileCode(userMessage);
-        File dir = CodeFileSaverExecutor.executeSaver(result, CodeGenTypeEnum.MULTI_FILE);
+        File dir = CodeFileSaverExecutor.executeSaver(result, CodeGenTypeEnum.MULTI_FILE, appId);
         log.info("多文件代码已保存：{}", dir.getAbsolutePath());
         return dir;
     }
@@ -77,10 +81,12 @@ public class AiCodeGeneratorFacade {
      *
      * @param userMessage     用户提示词
      * @param codeGenTypeEnum 生成类型
+     * @param appId           应用 ID
      * @return 模型原始文本片段
      */
-    public Flux<String> generateAndSaveCodeStream(String userMessage, CodeGenTypeEnum codeGenTypeEnum) {
+    public Flux<String> generateAndSaveCodeStream(String userMessage, CodeGenTypeEnum codeGenTypeEnum, Long appId) {
         ThrowUtils.throwIf(codeGenTypeEnum == null, ErrorCode.BAD_REQUEST, "生成类型为空");
+        ThrowUtils.throwIf(appId == null, ErrorCode.BAD_REQUEST, "应用 ID 为空");
         // 类型校验同步抛出；模型调用延迟到订阅时
         Supplier<Flux<String>> codeStreamSupplier = switch (codeGenTypeEnum) {
             case HTML -> () -> aiCodeGeneratorService.generateHtmlCodeStream(userMessage);
@@ -88,7 +94,7 @@ public class AiCodeGeneratorFacade {
             default -> throw new BizException(ErrorCode.BAD_REQUEST, "不支持的生成类型：" + codeGenTypeEnum.getValue());
         };
         // defer 保证每次订阅使用独立的拼接缓冲
-        return Flux.defer(() -> processCodeStream(codeStreamSupplier.get(), codeGenTypeEnum));
+        return Flux.defer(() -> processCodeStream(codeStreamSupplier.get(), codeGenTypeEnum, appId));
     }
 
     /**
@@ -96,16 +102,17 @@ public class AiCodeGeneratorFacade {
      *
      * @param codeStream      模型原始文本流
      * @param codeGenTypeEnum 生成类型
+     * @param appId           应用 ID
      * @return 模型原始文本片段
      */
-    private Flux<String> processCodeStream(Flux<String> codeStream, CodeGenTypeEnum codeGenTypeEnum) {
+    private Flux<String> processCodeStream(Flux<String> codeStream, CodeGenTypeEnum codeGenTypeEnum, Long appId) {
         StringBuilder codeBuilder = new StringBuilder();
         return codeStream
                 .doOnNext(codeBuilder::append)
                 .doOnComplete(() -> {
                     try {
                         Object result = CodeParserExecutor.executeParser(codeBuilder.toString(), codeGenTypeEnum);
-                        File dir = CodeFileSaverExecutor.executeSaver(result, codeGenTypeEnum);
+                        File dir = CodeFileSaverExecutor.executeSaver(result, codeGenTypeEnum, appId);
                         log.info("{} 代码（流式）已保存：{}", codeGenTypeEnum.getValue(), dir.getAbsolutePath());
                     } catch (Exception e) {
                         log.error("{} 代码（流式）保存失败", codeGenTypeEnum.getValue(), e);

@@ -1,6 +1,7 @@
 package com.zh.zhaicodempther.core;
 
 import cn.hutool.core.io.FileUtil;
+import cn.hutool.core.util.IdUtil;
 import com.zh.zhaicodempther.ai.AiCodeGeneratorService;
 import com.zh.zhaicodempther.constant.AppConstant;
 import com.zh.zhaicodempther.exception.BizException;
@@ -33,6 +34,8 @@ class AiCodeGeneratorFacadeStreamTest {
 
     private static final String PROMPT = "做个zh的登录页面";
 
+    private Long appId;
+
     @Mock
     private AiCodeGeneratorService aiCodeGeneratorService;
 
@@ -51,6 +54,7 @@ class AiCodeGeneratorFacadeStreamTest {
 
     @BeforeEach
     void setUp() {
+        appId = IdUtil.getSnowflakeNextId();
         dirsBefore = listOutputDirs();
     }
 
@@ -68,7 +72,7 @@ class AiCodeGeneratorFacadeStreamTest {
                 "```");
         Mockito.when(aiCodeGeneratorService.generateHtmlCodeStream(PROMPT)).thenReturn(Flux.fromIterable(chunks));
 
-        List<String> received = aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML)
+        List<String> received = aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, appId)
                 .collectList()
                 .block();
 
@@ -88,7 +92,7 @@ class AiCodeGeneratorFacadeStreamTest {
                 "```\n以上是登录页代码");
         Mockito.when(aiCodeGeneratorService.generateMultiFileCodeStream(PROMPT)).thenReturn(Flux.fromIterable(chunks));
 
-        List<String> received = aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.MULTI_FILE)
+        List<String> received = aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId)
                 .collectList()
                 .block();
 
@@ -105,7 +109,7 @@ class AiCodeGeneratorFacadeStreamTest {
                 .thenReturn(Flux.concat(Flux.just("```html\n<html>"), Flux.error(new IllegalStateException("模型中断"))));
 
         IllegalStateException e = Assertions.assertThrows(IllegalStateException.class,
-                () -> aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML).blockLast());
+                () -> aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, appId).blockLast());
 
         Assertions.assertEquals("模型中断", e.getMessage());
         Assertions.assertTrue(newDirs(CodeGenTypeEnum.HTML).isEmpty(), "流异常结束时不应落盘");
@@ -114,7 +118,7 @@ class AiCodeGeneratorFacadeStreamTest {
     @Test
     void stream_notSubscribed_modelNotCalled() {
         // 只构建不订阅：Flux.defer 延迟到订阅时才调用 AI 服务
-        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.MULTI_FILE);
+        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId);
 
         Mockito.verifyNoInteractions(aiCodeGeneratorService);
     }
@@ -122,7 +126,62 @@ class AiCodeGeneratorFacadeStreamTest {
     @Test
     void stream_nullType_throwsBizException() {
         Assertions.assertThrows(BizException.class,
-                () -> aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, null));
+                () -> aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, null, appId));
+        Mockito.verifyNoInteractions(aiCodeGeneratorService);
+    }
+
+    @Test
+    void sameApp_streamAgain_reusesDirectoryAndOverwritesFile() {
+        Mockito.when(aiCodeGeneratorService.generateHtmlCodeStream(PROMPT))
+                .thenReturn(Flux.just("```html\n<html>第一版</html>\n```"),
+                        Flux.just("```html\n<html>第二版</html>\n```"));
+
+        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, appId).blockLast();
+        File dir = findSingleNewDir(CodeGenTypeEnum.HTML);
+        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, appId).blockLast();
+
+        Assertions.assertEquals(1, newDirs(CodeGenTypeEnum.HTML).size(), "重复保存不应新建额外目录");
+        Assertions.assertEquals("<html>第二版</html>", readFile(dir, "index.html"));
+    }
+
+    @Test
+    void multiFileStream_noHtmlBlock_keepsExistingFiles() {
+        Mockito.when(aiCodeGeneratorService.generateMultiFileCodeStream(PROMPT))
+                .thenReturn(Flux.just("```html\n<html>第一版</html>\n```\n```css\nbody{}\n```\n```js\nlet a;\n```"),
+                        Flux.just("好的，请问具体要改哪里？"));
+
+        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId).blockLast();
+        File dir = findSingleNewDir(CodeGenTypeEnum.MULTI_FILE);
+        // 第二次回复不含代码块：片段仍透传，但不应覆盖已有文件
+        List<String> received = aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId)
+                .collectList()
+                .block();
+
+        Assertions.assertEquals(List.of("好的，请问具体要改哪里？"), received);
+        Assertions.assertEquals("<html>第一版</html>", readFile(dir, "index.html"));
+        Assertions.assertEquals("body{}", readFile(dir, "style.css"));
+        Assertions.assertEquals("let a;", readFile(dir, "script.js"));
+    }
+
+    @Test
+    void htmlStream_blankContent_keepsExistingFile() {
+        Mockito.when(aiCodeGeneratorService.generateHtmlCodeStream(PROMPT))
+                .thenReturn(Flux.just("```html\n<html>第一版</html>\n```"), Flux.just("  \n "));
+
+        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, appId).blockLast();
+        File dir = findSingleNewDir(CodeGenTypeEnum.HTML);
+        aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, appId).blockLast();
+
+        Assertions.assertEquals("<html>第一版</html>", readFile(dir, "index.html"));
+    }
+
+    @Test
+    void stream_nullAppId_throwsBeforeCallingModel() {
+        BizException e = Assertions.assertThrows(BizException.class,
+                () -> aiCodeGeneratorFacade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.HTML, null));
+
+        Assertions.assertEquals("应用 ID 为空", e.getMessage());
+        Assertions.assertTrue(newDirs(CodeGenTypeEnum.HTML).isEmpty(), "应用 ID 为空时不应建目录");
         Mockito.verifyNoInteractions(aiCodeGeneratorService);
     }
 
@@ -143,6 +202,7 @@ class AiCodeGeneratorFacadeStreamTest {
         List<File> dirs = newDirs(type);
         createdDirs.addAll(dirs);
         Assertions.assertEquals(1, dirs.size(), "应新建且仅新建一个输出目录");
+        Assertions.assertEquals(type.getValue() + "_" + appId, dirs.get(0).getName(), "目录名应包含传入的应用 ID");
         return dirs.get(0);
     }
 

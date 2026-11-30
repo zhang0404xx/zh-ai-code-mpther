@@ -4,7 +4,7 @@ langchain4j:
   open-ai:
     chat-model:
       base-url: https://api.deepseek.com
-      api-key: sk-642e8bc9bacd4bb4b1131b516d56d47d
+      api-key: sk-d0b22b5a0f774efc93b423c73e4d988a
       model-name: deepseek-flash
       max-tokens: 8192
       log-requests: true
@@ -14,7 +14,7 @@ langchain4j:
       max-retries: 5
     streaming-chat-model:
       base-url: https://api.deepseek.com
-      api-key: sk-642e8bc9bacd4bb4b1131b516d56d47d
+      api-key: sk-d0b22b5a0f774efc93b423c73e4d988a
       model-name: deepseek-flash
       max-tokens: 8192
       log-requests: true

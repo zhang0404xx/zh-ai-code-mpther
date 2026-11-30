@@ -11,6 +11,8 @@ import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Pointcut;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.springframework.core.annotation.Order;
+import org.springframework.core.io.Resource;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.validation.BindingResult;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -143,6 +145,10 @@ public class ControllerLogAspect {
     private String toLogString(Object obj) {
         if (obj == null) {
             return "null";
+        }
+        // 文件资源不做 JSON 序列化：Jackson 会调用 getInputStream / getContentAsByteArray，导致流泄漏和整文件入日志
+        if (obj instanceof ResponseEntity<?> entity && entity.getBody() instanceof Resource resource) {
+            return "ResponseEntity(" + entity.getStatusCode() + ", " + resource.getDescription() + ")";
         }
         String str;
         try {

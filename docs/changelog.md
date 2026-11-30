@@ -3,9 +3,130 @@
 > 记录本项目的所有变更（遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，日期格式 `YYYY-MM-DD`）。
 > **维护约定**：任何依赖、配置、类结构、接口的增删改，都在本文件对应日期下新增条目，并同步更新 [file-class-reference.md](file-class-reference.md)；若涉及问题排查，另记入 [pitfalls.md](pitfalls.md)；若有功能 / 链路新增，同步更新 [project-guide.md](project-guide.md)（无新增则不改）。
 >
-> 最后更新：2026-11-25
+> 最后更新：2026-11-30
 
 ## [未发布]
+
+### 新增（Added，2026-11-30）
+
+#### 图片上传与应用封面更新
+
+- 新增 `FileController`：`POST /api/file/upload` 接收 multipart 字段 `file`，要求登录，返回 `Result<String>`，`data` 为完整图片 URL；`GET /api/file/images/{filename}` 公开读取图片，返回正确的图片媒体类型与 `X-Content-Type-Options: nosniff`，缺失 / 非法文件名返回 404。
+- 新增 `FileUploadService`：只允许真实 PNG / JPEG，最大 5MB；读取实际内容并解码验证，先检查宽高 ≤ 8192、总像素 ≤ 2000 万。存储到 `./tmp/uploads`，UUID 文件名不使用客户端路径，`CREATE_NEW` 避免覆盖，图片读取拒绝符号链接。
+- 配置 `spring.servlet.multipart.max-file-size: 5MB` / `max-request-size: 6MB`；`zh.upload.directory` 控制保存目录，`zh.upload.base-url` 留空时根据请求生成包含端口与 context-path 的 URL，反向代理环境可配置公网前缀（含 `/api`）。复用 Spring MVC 与 JDK ImageIO，不新增依赖。
+
+### 变更（Changed，2026-11-30）
+
+- `AppUpdateRequest` 新增 `String cover` 与 `LocalDateTime updateTime`；`AppController#updateApp` 显式写入这两个字段。`updateTime` 接收 ISO 8601 时间，未传时使用服务端当前时间；`editTime` 仍为当前时间。
+- 用户更新支持单独传 `id + cover`，不必同时改名称；至少提供名称 / 封面 / 更新时间中的一个字段。名称传入时不能空白，封面长度 ≤ 512；`cover: null` 不修改，`cover: ""` 清除。保留登录与应用归属校验，上传 URL 不会自动绑定到任何应用，调用方需再提交更新。
+- `GlobalExceptionHandler` 为缺少 multipart 文件和容器超限请求返回统一 `40000` 错误，沿用当前 HTTP 400 映射；没有调整其他错误码逻辑。
+- 同步文件 / 类说明、业务讲解与 P-31 封面上传链路契约。
+
+### 验证（Verified，2026-11-30）
+
+- JDK 21 执行 `mvnw -B test "-Dtest=FileUploadAndAppUpdateTest,AppServiceImplDeployTest,AiCodeGeneratorFacadeSaveTest,AiCodeGeneratorFacadeStreamTest"`，51 例全部通过（新增上传 / 更新 20 例，既有部署 / 门面回归 31 例），主代码及测试编译通过。
+- MockMvc 验证上传 → GET 返回 URL → 将该 URL 赋值给 `cover` 更新；覆盖 PNG / JPEG、伪造 MIME / 文件名、重复上传、空文件、缺文件、伪图片、GIF、损坏内容、超限大小 / 尺寸、未登录、非法访问路径、公网前缀、时间绑定、仅封面更新、旧改名请求兼容、清除封面、应用归属及更新失败。
+- 测试使用 JUnit 临时目录，登录查询与数据库模拟；未加载 AOP、启动后台服务、占用 8123 或调用模型。容器超限通过异常处理器测试覆盖，未做真实 multipart 容器及数据库实测。
+
+### 新增（Added，2026-11-29）
+
+#### 应用部署 HTTP 入口
+
+- `AppController#deployApp` 新增 `POST /api/app/deploy`，JSON 请求体为 `AppDeployRequest`（`appId`）；显式校验 ID 非空且为正数，标注 `@AuthCheck` 并获取当前登录用户。
+- 复用已有 `AppService#deployApp` 完成创建者校验、静态资源复制、部署信息更新；返回 `Result<String>`，`data` 为 `http://localhost:8123/api/static/deploy/{deployKey}/`。须携带登录 Session Cookie，管理员也不能部署他人应用。
+- 完善已有 `AppDeployRequest` 的 Lombok `@Data` 和字段注释，支持 JSON 绑定及 `getAppId()`；未改动服务层复制逻辑、部署目录或静态访问路由。
+- 扩展现有 `AppServiceImplDeployTest`：增加 3 个 HTTP 异常测试，并将首次部署用例改为由 POST 触发真实复制，再 GET 返回地址验证部署副本；模拟登录查询和数据库，不加载 AOP。
+
+#### 应用部署服务
+
+- `AppServiceImpl#deployApp` 按现有九条业务注释实现：校验 ID / 登录、查询应用、仅创建者可部署、复用或生成六位字母数字 `deployKey`、解析生成类型、检查代码目录及 `index.html`、复制文件、更新数据库、返回 URL。
+- 新标识同时检查部署目录和数据库是否已占用，最多尝试 10 次；已有标识必须为六位字母数字。源目录为 `tmp/code_output/{codeGenType}_{appId}/`，目标为 `tmp/code_deploy/{deployKey}/`，递归复制内容并覆盖同名文件，不额外嵌套源目录。
+- 数据库仅更新 `id` / `deployKey` / `deployedTime`；复制失败保留异常原因，更新失败不返回成功地址。文件系统与数据库不构成原子事务；重复复制不清理旧目录中多余文件，随机标识查重不等于多实例并发唯一性保证。
+- `StaticResourceController` 新增 `GET /api/static/deploy/{deployKey}/**` 读取部署副本，复用预览的重定向、路径校验和媒体类型处理；原有 `/api/static/{bizType}_{appId}/` 预览地址保持不变。
+- `CODE_DEPLOY_HOST` 改为完整访问前缀 `http://localhost:8123/api/static/deploy`（目录、路由与 URL 一致性见 P-30）；本次未新增 `AppController` 的 HTTP 部署入口。
+- 新增 `AppServiceImplDeployTest`：12 例，模拟数据库、真实复制隔离测试文件，并用 MockMvc 验证部署地址与原有预览；不启动服务、不调用模型，测试目录自动清理。
+
+#### 生成网站静态资源预览接口
+
+- `controller/StaticResourceController.java`：新增 `GET /api/static/{deployKey}/**`，把 `tmp/code_output/{deployKey}/` 下的文件按原路径返回（`deployKey` 即生成目录名，如 `multi_file_123`）；无需登录。
+- 访问 `/static/{deployKey}` 时 301 重定向到带 `/` 的地址，`/` 结尾时返回 `index.html`，页面中 `style.css` / `script.js` 等相对路径才能正确解析。
+- 路径 `normalize` 后必须仍在 `tmp/code_output/{deployKey}/` 下，否则返回 404；文件不存在同样 404。`Content-Type` 由 `MediaTypeFactory` 按扩展名推断，文本类（html / css / js / json）追加 `charset=UTF-8`。
+- `ControllerLogAspect#toLogString`：`ResponseEntity` 的 body 为 `Resource` 时只记录状态与资源描述，不做 JSON 序列化（Jackson 会调用 `getInputStream` / `getContentAsByteArray`，导致流泄漏并把整文件写进日志）。
+
+### 验证（Verified，2026-11-29）
+
+- HTTP 部署入口：JDK 21 执行 `mvnw -B test "-Dtest=AppServiceImplDeployTest"`，15 例全部通过。覆盖字符串 / 数字 `appId` 绑定、空请求体 / 空对象 / 非正数 / 类型错误、未登录、他人应用、不存在应用、未生成代码；成功 POST 返回 URL，GET 部署 HTML / CSS / 子目录 JS 验证通过。未启动后台服务、连接真实数据库或调用模型；standalone MockMvc 未验证权限切面。
+- JDK 21 编译通过；部署测试 `AppServiceImplDeployTest` 12 例全部通过，覆盖首次 / 重复部署、权限与参数、标识碰撞重试、缺少首页、复制及数据库更新失败。
+- 原有同步 / 流式门面 Mock 回归测试 16 例通过；MockMvc 验证部署 HTML / CSS / 子目录 JS 为 200、无尾 `/` 为 301、缺失文件及越界路径为 404，原预览仍可读取生成目录。
+- 数据库调用为模拟验证，未做真实数据库部署验证；未启动后台服务或占用 8123 端口。
+
+| 检查项 | 结果 |
+|---|---|
+| `mvnw spring-boot:run`（JDK 21，`local` profile） | `Started ZhAiCodeMptherApplication in 2.697 seconds` |
+| `GET /api/static/multi_file_484204624287387648` | 301，`Location` 为同地址加 `/` |
+| `GET .../multi_file_484204624287387648/`、`/style.css`、`/script.js` | 均 200，分别为 `text/html` / `text/css` / `text/javascript`，均带 `charset=UTF-8` |
+| `GET .../nope.css` | 404 |
+| `GET .../..%2F..%2Fpom.xml` | 400（Tomcat 默认拒绝编码斜杠，未进入控制器；控制器自身另有越界校验） |
+| 验证后服务关闭 | Java 进程与 Maven 父进程已停止，8123 端口已释放 |
+
+### 新增（Added，2026-11-28）
+
+#### 应用代码生成 SSE 入口与参数校验
+
+- `AppController#chatToGenCode`：`GET /api/app/chat/gen/code`，必填 Query 参数 `appId` / `prompt`；显式校验应用 ID 为正数、提示词非空白。
+- 标注 `@AuthCheck`，获取当前登录用户后调用现有 `AppService#chatToGenCode`；应用存在、归属及生成类型由服务层校验，直接返回 `Flux<String>`，不包 `Result`。未实现 ChatMemory 或对话历史。
+- 修正占位调用 `Result.ok(appService.genChatCode())`；现有服务方法名为 `chatToGenCode`，SSE 正常输出使用 `text/event-stream`。
+- 实测发现 SSE 请求出错后 JSON 错误体无法协商（`HttpMediaTypeNotAcceptableException`）；`GlobalExceptionHandler#build` 显式设置 `application/json`，仅用于流开始前的错误响应，不改变 HTTP 状态映射（见 P-29）。
+
+### 变更（Changed，2026-11-28）
+
+#### SSE 片段封装为 JSON
+
+- `AppController#chatToGenCode` 返回类型 `Flux<String>` → `Flux<ServerSentEvent<String>>`：每个模型片段以 Hutool `JSONUtil` 封装为 `data:{"d":"片段"}`，避免 SSE 按行拆分 / 裁剪导致片段内空格与换行丢失。
+- 流正常结束后追加一条 `event:done`（`data` 为空），前端收到后关闭 `EventSource`，避免自动重连再次触发生成。
+- 服务层与门面仍为 `Flux<String>`，落盘逻辑不变；流开始前的异常仍按全局处理器返回 JSON `Result`。
+
+### 修复（Fixed，2026-11-28）
+
+#### 生成结果无 HTML 代码时覆盖已有文件
+
+- `HtmlCodeHandler` / `MultiFileCodeHandler` 重写 `validateInput`：`htmlCode` 为空白时抛 `BizException(BUSINESS_ERROR, "HTML 代码为空，跳过保存")`，不写任何文件。
+- 修复前：同一应用再次生成时，若模型回复不含代码块（如反问「请问改哪里」），多文件模式三个文件全部被写成空文件，已有代码丢失（见 [pitfalls.md](pitfalls.md) P-28）。
+- 流式路径中该异常由门面 `doOnComplete` 捕获记 `error` 日志，片段照常透传，旧文件保留；同步路径直接抛给调用方。
+- 多文件模式 css / js 缺失仍写空文件，保证与新 HTML 一致；单文件模式无 html 代码块时整段文本作为 HTML 的兜底未改动。
+- `AiCodeGeneratorFacadeStreamTest` 新增 2 例：多文件第二次回复无代码块、单文件第二次回复为空白，断言旧文件内容不变。
+
+### 验证（Verified，2026-11-28）
+
+- `mvnw -B test "-Dtest=AiCodeGeneratorFacadeSaveTest,AiCodeGeneratorFacadeStreamTest"`（JDK 21）：`Tests run: 16, Failures: 0, Errors: 0`，BUILD SUCCESS；Mock AI 服务，未启动服务或调用真实模型。
+- SSE 入口经 JDK 21 编译并启动验证；请求携带 `Accept: text/event-stream`，未登录返回 HTTP 400 + `40100`，缺 `appId` / 缺 `prompt` / `appId=abc` 返回 HTTP 400 + `40000`，均为 `application/json`。未登录先被权限切面拦截；未验证已登录的非正数 ID、空白提示词及真实生成流。
+- 测试服务及 Maven / cmd 父进程全部关闭，确认 8123 已释放；未调用真实模型。
+- SSE 片段 JSON 封装：`mvnw -B -q -DskipTests compile`（JDK 21）通过；因 DeepSeek 账户余额不足（`insufficient_balance_error`），未启动服务验证真实生成流。
+
+### 新增（Added，2026-11-27）
+
+- 实现 `AppServiceImpl#chatToGenCode`：校验应用 ID、提示词和登录状态，查应用并校验创建者，按应用配置选择生成类型，返回门面的 `Flux<String>`；未新增 HTTP / SSE 端点。
+
+### 验证（Verified，2026-11-27）
+
+- `mvnw -B test "-Dtest=AiCodeGeneratorFacadeStreamTest"`：7 个流式门面回归用例通过，未启动服务或调用真实模型。
+
+### 变更（Changed，2026-11-26）
+
+#### 代码落盘目录按应用 ID 命名
+
+- `CodeFileSaverTemplate.saveCode(T, Long appId)` → `buildUniqueDir(appId)`，目录使用 `tmp/code_output/{bizType}_{appId}/`；移除不再使用的 `IdUtil` 导入。
+- `CodeFileSaverExecutor.executeSaver(Object, CodeGenTypeEnum, Long appId)` 与门面的同步 / 流式入口及私有方法全部增加并透传 `appId`；门面与目录构建处对空应用 ID 抛 `BizException(BAD_REQUEST, "应用 ID 为空")`，无效参数不调用模型。
+- 同一应用同一类型重复生成复用目录并覆盖同名文件；网页文件名保持不变，原有目录不自动迁移或清理（见 [pitfalls.md](pitfalls.md) P-27）。
+- 三个门面测试类更新调用参数；Mock 测试每例生成独立测试 ID，新增同步 / 流式重复保存及空 ID 用例，目录断言改为精确匹配 `{bizType}_{appId}`。
+- 同步更新类方法清单、落盘链路说明及踩坑记录；未新增 HTTP 接口，后续业务调用方需传入真实 `app.id`。
+
+### 验证（Verified，2026-11-26）
+
+| 检查项 | 结果 |
+|---|---|
+| `mvnw -B test "-Dtest=AiCodeGeneratorFacadeSaveTest,AiCodeGeneratorFacadeStreamTest"`（JDK 21） | 主代码及测试编译通过；`Tests run: 14, Failures: 0, Errors: 0`，BUILD SUCCESS（21.744 s） |
+| 验证范围 | Mock AI 服务，不调用 DeepSeek、不访问数据库、不启动服务；测试目录由已有 `@AfterEach` 清理 |
 
 ### 修复（Fixed，2026-11-25）
 

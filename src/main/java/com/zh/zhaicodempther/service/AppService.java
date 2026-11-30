@@ -2,11 +2,12 @@ package com.zh.zhaicodempther.service;
 
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.core.service.IService;
-import com.zh.zhaicodempther.model.dto.AppAddRequest;
-import com.zh.zhaicodempther.model.dto.AppQueryRequest;
+import com.zh.zhaicodempther.model.dto.app.AppAddRequest;
+import com.zh.zhaicodempther.model.dto.app.AppQueryRequest;
 import com.zh.zhaicodempther.model.entity.App;
 import com.zh.zhaicodempther.model.entity.User;
 import com.zh.zhaicodempther.model.vo.AppVo;
+import reactor.core.publisher.Flux;
 
 import java.util.List;
 
@@ -45,4 +46,21 @@ public interface AppService extends IService<App> {
      * @return 查询条件
      */
     QueryWrapper getQueryWrapper(AppQueryRequest appQueryRequest);
+
+    /**
+     * 根据用户提示词为指定应用生成代码，以流式方式返回生成内容
+     * @param appId 应用 ID
+     * @param prompt 用户提示词
+     * @param loginUser 当前登录用户
+     * @return 代码生成内容流
+     */
+    Flux<String> chatToGenCode(Long appId, String prompt,User loginUser);
+
+    /**
+     * 部署指定应用
+     * @param appId 应用 ID
+     * @param loginUser 当前登录用户
+     * @return 应用部署后的访问地址
+     */
+    String deployApp(Long appId,User loginUser);
 }

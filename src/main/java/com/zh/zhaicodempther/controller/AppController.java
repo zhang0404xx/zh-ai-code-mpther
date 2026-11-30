@@ -1,6 +1,7 @@
 package com.zh.zhaicodempther.controller;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.json.JSONUtil;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.zh.zhaicodempther.annotation.AuthCheck;
@@ -9,30 +10,30 @@ import com.zh.zhaicodempther.common.Result;
 import com.zh.zhaicodempther.constant.AppConstant;
 import com.zh.zhaicodempther.exception.ErrorCode;
 import com.zh.zhaicodempther.exception.ThrowUtils;
-import com.zh.zhaicodempther.model.dto.AppAddRequest;
-import com.zh.zhaicodempther.model.dto.AppAdminUpdateRequest;
-import com.zh.zhaicodempther.model.dto.AppQueryRequest;
-import com.zh.zhaicodempther.model.dto.AppUpdateRequest;
+import com.zh.zhaicodempther.model.dto.app.AppAddRequest;
+import com.zh.zhaicodempther.model.dto.app.AppAdminUpdateRequest;
+import com.zh.zhaicodempther.model.dto.app.AppDeployRequest;
+import com.zh.zhaicodempther.model.dto.app.AppQueryRequest;
+import com.zh.zhaicodempther.model.dto.app.AppUpdateRequest;
 import com.zh.zhaicodempther.model.entity.User;
 import com.zh.zhaicodempther.model.enums.UserRoleEnum;
 import com.zh.zhaicodempther.model.vo.AppVo;
 import com.zh.zhaicodempther.service.UserService;
+import io.swagger.v3.oas.annotations.Operation;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springdoc.core.annotations.ParameterObject;
-import org.springframework.web.bind.annotation.DeleteMapping;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.PutMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
+import org.springframework.web.bind.annotation.*;
 import com.zh.zhaicodempther.model.entity.App;
 import com.zh.zhaicodempther.service.AppService;
-import org.springframework.web.bind.annotation.RestController;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 应用 控制层。
@@ -49,7 +50,52 @@ public class AppController {
     @Resource
     private UserService userService;
 
-    // region 用户接口
+    /**
+     * 对话生成应用代码（SSE 流式返回模型输出，仅应用创建者可调用）
+     * <p>
+     * 每个片段封装为 {@code {"d":"片段"}}，保留片段中的空格与换行；流结束时发送 {@code event:done}
+     *
+     * @param appId   应用 ID
+     * @param prompt  用户提示词
+     * @param request HTTP请求对象
+     * @return JSON 封装的模型文本片段
+     */
+    @GetMapping(value = "/chat/gen/code", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    @AuthCheck
+    public Flux<ServerSentEvent<String>> chatToGenCode(@RequestParam Long appId,
+                                                       @RequestParam String prompt,
+                                                       HttpServletRequest request) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
+        ThrowUtils.throwIf(StrUtil.isBlank(prompt), ErrorCode.BAD_REQUEST, "提示词不能为空");
+        User loginUser = userService.getLoginUser(request);
+        Flux<String> contentFlux = appService.chatToGenCode(appId, prompt, loginUser);
+        return contentFlux
+                .map(chunk -> ServerSentEvent.<String>builder()
+                        .data(JSONUtil.toJsonStr(Map.of("d", chunk)))
+                        .build())
+                .concatWith(Mono.just(ServerSentEvent.<String>builder()
+                        .event("done")
+                        .data("")
+                        .build()));
+    }
+
+    /**
+     * 部署应用：将生成的静态资源复制到部署目录，仅应用创建者可调用
+     *
+     * @param appDeployRequest 部署请求，包含应用 ID
+     * @param request          HTTP 请求对象，用于获取当前登录用户
+     * @return 部署后可访问的 URL
+     */
+    @Operation(summary = "部署应用", description = "仅应用创建者可部署，复制静态资源并返回访问 URL")
+    @PostMapping("/deploy")
+    @AuthCheck
+    public Result<String> deployApp(@RequestBody AppDeployRequest appDeployRequest, HttpServletRequest request) {
+        ThrowUtils.throwIf(appDeployRequest == null || appDeployRequest.getAppId() == null
+                || appDeployRequest.getAppId() <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
+        User loginUser = userService.getLoginUser(request);
+        String deployUrl = appService.deployApp(appDeployRequest.getAppId(), loginUser);
+        return Result.ok(deployUrl);
+    }
 
     /**
      * 创建应用（须填写 initPrompt）
@@ -67,7 +113,7 @@ public class AppController {
     }
 
     /**
-     * 根据 id 修改自己的应用（目前只支持修改应用名称）
+     * 根据 id 修改自己的应用名称、封面及更新时间
      *
      * @param appUpdateRequest 更新请求
      * @param request          HTTP请求对象
@@ -78,13 +124,22 @@ public class AppController {
     public Result<Boolean> updateApp(@RequestBody AppUpdateRequest appUpdateRequest, HttpServletRequest request) {
         ThrowUtils.throwIf(appUpdateRequest == null || appUpdateRequest.getId() == null || appUpdateRequest.getId() <= 0,
                 ErrorCode.BAD_REQUEST, "应用 id 不合法");
-        ThrowUtils.throwIf(StrUtil.isBlank(appUpdateRequest.getAppName()), ErrorCode.BAD_REQUEST, "应用名称不能为空");
+        ThrowUtils.throwIf(appUpdateRequest.getAppName() == null && appUpdateRequest.getCover() == null
+                && appUpdateRequest.getUpdateTime() == null, ErrorCode.BAD_REQUEST, "至少需要更新一个字段");
+        ThrowUtils.throwIf(appUpdateRequest.getAppName() != null && StrUtil.isBlank(appUpdateRequest.getAppName()),
+                ErrorCode.BAD_REQUEST, "应用名称不能为空");
+        ThrowUtils.throwIf(appUpdateRequest.getCover() != null && appUpdateRequest.getCover().length() > 512,
+                ErrorCode.BAD_REQUEST, "封面地址不能超过 512 个字符");
         User loginUser = userService.getLoginUser(request);
         checkOwnApp(appUpdateRequest.getId(), loginUser);
+        LocalDateTime now = LocalDateTime.now();
+        // 未传名称或封面时保留原值；只上传封面后也可直接更新，不必同时改名。
         App app = App.builder()
                 .id(appUpdateRequest.getId())
                 .appName(appUpdateRequest.getAppName())
-                .editTime(LocalDateTime.now())
+                .cover(appUpdateRequest.getCover())
+                .updateTime(appUpdateRequest.getUpdateTime() != null ? appUpdateRequest.getUpdateTime() : now)
+                .editTime(now)
                 .build();
         boolean result = appService.updateById(app);
         ThrowUtils.throwIf(!result, ErrorCode.INTERNAL_SERVER_ERROR, "更新应用失败");

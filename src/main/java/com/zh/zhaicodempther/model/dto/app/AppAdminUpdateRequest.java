@@ -1,4 +1,4 @@
-package com.zh.zhaicodempther.model.dto;
+package com.zh.zhaicodempther.model.dto.app;
 
 import lombok.Data;
 

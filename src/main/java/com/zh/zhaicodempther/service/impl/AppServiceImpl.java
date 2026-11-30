@@ -2,15 +2,17 @@ package com.zh.zhaicodempther.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.collection.CollUtil;
+import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.zh.zhaicodempther.constant.AppConstant;
+import com.zh.zhaicodempther.core.AiCodeGeneratorFacade;
 import com.zh.zhaicodempther.exception.BizException;
 import com.zh.zhaicodempther.exception.ErrorCode;
 import com.zh.zhaicodempther.exception.ThrowUtils;
-import com.zh.zhaicodempther.model.dto.AppAddRequest;
-import com.zh.zhaicodempther.model.dto.AppQueryRequest;
+import com.zh.zhaicodempther.model.dto.app.AppAddRequest;
+import com.zh.zhaicodempther.model.dto.app.AppQueryRequest;
 import com.zh.zhaicodempther.model.entity.App;
 import com.zh.zhaicodempther.mapper.AppMapper;
 import com.zh.zhaicodempther.model.entity.User;
@@ -21,7 +23,14 @@ import com.zh.zhaicodempther.service.AppService;
 import com.zh.zhaicodempther.service.UserService;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Service;
+import org.springframework.util.FileSystemUtils;
+import reactor.core.publisher.Flux;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +46,9 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
 
     @Resource
     private UserService userService;
+
+    @Resource
+    private AiCodeGeneratorFacade aiCodeGeneratorFacade;
 
     /**
      * 创建应用
@@ -126,5 +138,86 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
                 .eq(App::getUserId, appQueryRequest.getUserId(), appQueryRequest.getUserId() != null)
                 .orderBy(App::getCreateTime, false);
         return queryWrapper;
+    }
+
+    @Override
+    public Flux<String> chatToGenCode(Long appId, String prompt, User loginUser) {
+        // 1.校验应用 ID、提示词和登录身份
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
+        ThrowUtils.throwIf(StrUtil.isBlank(prompt), ErrorCode.BAD_REQUEST, "提示词不能为空");
+        ThrowUtils.throwIf(loginUser == null || loginUser.getId() == null, ErrorCode.UNAUTHORIZED, "用户未登录");
+
+        // 2.查询应用信息
+        App app = this.getById(appId);
+        ThrowUtils.throwIf(app == null, ErrorCode.DATA_NOT_FOUND, "应用不存在");
+
+        // 3.仅应用创建者可以对话生成代码
+        ThrowUtils.throwIf(!loginUser.getId().equals(app.getUserId()), ErrorCode.FORBIDDEN, "只能操作自己的应用");
+
+        // 4.将应用保存的生成类型转换为枚举
+        CodeGenTypeEnum codeGenType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
+        ThrowUtils.throwIf(codeGenType == null, ErrorCode.BAD_REQUEST, "应用的代码生成类型不合法");
+
+        // 5.调用门面的流式生成接口
+        return aiCodeGeneratorFacade.generateAndSaveCodeStream(prompt, codeGenType, appId);
+    }
+
+    @Override
+    public String deployApp(Long appId, User loginUser) {
+        //  1.校验应用 ID 和登录身份
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
+        ThrowUtils.throwIf(loginUser == null || loginUser.getId() == null, ErrorCode.UNAUTHORIZED, "用户未登录");
+
+        //  2.查询应用信息
+        App app = this.getById(appId);
+        ThrowUtils.throwIf(app == null, ErrorCode.DATA_NOT_FOUND, "应用不存在");
+
+        //  3.仅应用创建者可以部署应用
+        ThrowUtils.throwIf(!loginUser.getId().equals(app.getUserId()), ErrorCode.FORBIDDEN, "只能部署自己的应用");
+
+        //  4.检查是否已有deployKey 如果没有生成6位deployKey(字母 + 数字)
+        String deployKey = app.getDeployKey();
+        if (StrUtil.isBlank(deployKey)) {
+            // 同时检查数据库和目录，避免随机标识碰撞覆盖其他应用；最多尝试 10 次
+            for (int attempt = 0; attempt < 10; attempt++) {
+                String candidate = RandomUtil.randomString(6);
+                if (!Files.exists(Paths.get(AppConstant.CODE_DEPLOY_ROOT_DIR, candidate))
+                        && this.count(QueryWrapper.create().eq(App::getDeployKey, candidate)) == 0) {
+                    deployKey = candidate;
+                    break;
+                }
+            }
+            ThrowUtils.throwIf(StrUtil.isBlank(deployKey), ErrorCode.INTERNAL_SERVER_ERROR, "生成部署标识失败，请重试");
+        }
+        ThrowUtils.throwIf(!deployKey.matches("[a-zA-Z0-9]{6}"), ErrorCode.BAD_REQUEST, "应用的部署标识不合法");
+
+        //  5.获取代码生成类型 获取代码原始路径
+        CodeGenTypeEnum codeGenType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
+        ThrowUtils.throwIf(codeGenType == null, ErrorCode.BAD_REQUEST, "应用的代码生成类型不合法");
+        Path sourceDir = Paths.get(AppConstant.CODE_OUTPUT_ROOT_DIR, codeGenType.getValue() + "_" + appId);
+
+        //  6.检查路径是否存在文件
+        ThrowUtils.throwIf(!Files.isDirectory(sourceDir) || !Files.isRegularFile(sourceDir.resolve("index.html")),
+                ErrorCode.OPERATION_NOT_ALLOWED, "应用代码尚未生成或缺少 index.html，请先生成代码");
+
+        //  7.复制文件到指定目录
+        Path deployDir = Paths.get(AppConstant.CODE_DEPLOY_ROOT_DIR, deployKey);
+        try {
+            // 复制目录内容（含子目录），重复部署覆盖同名文件，不增加一层原目录名
+            FileSystemUtils.copyRecursively(sourceDir, deployDir);
+        } catch (IOException e) {
+            throw new BizException(ErrorCode.INTERNAL_SERVER_ERROR, "复制应用代码失败", e);
+        }
+
+        //  8.更新数据库
+        App updateApp = App.builder()
+                .id(appId)
+                .deployKey(deployKey)
+                .deployedTime(LocalDateTime.now())
+                .build();
+        ThrowUtils.throwIf(!this.updateById(updateApp), ErrorCode.INTERNAL_SERVER_ERROR, "更新应用部署信息失败");
+
+        //  9.返回可访问的 URL 地址
+        return AppConstant.CODE_DEPLOY_HOST + "/" + deployKey + "/";
     }
 }

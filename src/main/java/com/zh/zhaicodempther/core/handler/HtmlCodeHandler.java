@@ -1,8 +1,11 @@
 package com.zh.zhaicodempther.core.handler;
 
+import cn.hutool.core.util.StrUtil;
 import com.zh.zhaicodempther.ai.model.HtmlCodeResult;
 import com.zh.zhaicodempther.core.parser.CodeParser;
 import com.zh.zhaicodempther.core.saver.CodeFileSaverTemplate;
+import com.zh.zhaicodempther.exception.ErrorCode;
+import com.zh.zhaicodempther.exception.ThrowUtils;
 import com.zh.zhaicodempther.model.enums.CodeGenTypeEnum;
 
 /**
@@ -23,6 +26,15 @@ public class HtmlCodeHandler extends CodeFileSaverTemplate<HtmlCodeResult> imple
         result.setHtmlCode(htmlCode != null ? htmlCode : codeContent.trim());
         result.setDescription(extractDescription(codeContent));
         return result;
+    }
+
+    /**
+     * html 代码为空时不落盘，避免覆盖已有文件
+     */
+    @Override
+    protected void validateInput(HtmlCodeResult result) {
+        super.validateInput(result);
+        ThrowUtils.throwIf(StrUtil.isBlank(result.getHtmlCode()), ErrorCode.BUSINESS_ERROR, "HTML 代码为空，跳过保存");
     }
 
     @Override

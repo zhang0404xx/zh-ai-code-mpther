@@ -1,6 +1,7 @@
 package com.zh.zhaicodempther.core;
 
 import cn.hutool.core.io.FileUtil;
+import cn.hutool.core.util.IdUtil;
 import com.zh.zhaicodempther.ai.AiCodeGeneratorService;
 import com.zh.zhaicodempther.ai.model.HtmlCodeResult;
 import com.zh.zhaicodempther.ai.model.MultiFileCodeResult;
@@ -34,6 +35,8 @@ class AiCodeGeneratorFacadeSaveTest {
 
     private static final String PROMPT = "做个zh的登录页面";
 
+    private Long appId;
+
     @Mock
     private AiCodeGeneratorService aiCodeGeneratorService;
 
@@ -52,6 +55,7 @@ class AiCodeGeneratorFacadeSaveTest {
 
     @BeforeEach
     void setUp() {
+        appId = IdUtil.getSnowflakeNextId();
         dirsBefore = listOutputDirs();
     }
 
@@ -67,10 +71,10 @@ class AiCodeGeneratorFacadeSaveTest {
         result.setDescription("登录页");
         Mockito.when(aiCodeGeneratorService.generateHtmlCode(PROMPT)).thenReturn(result);
 
-        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML));
+        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId));
 
         Assertions.assertTrue(dir.isDirectory(), "输出目录未生成");
-        Assertions.assertTrue(dir.getName().startsWith(CodeGenTypeEnum.HTML.getValue() + "_"), "目录前缀应为 html_");
+        Assertions.assertEquals("html_" + appId, dir.getName(), "目录名应包含传入的应用 ID");
         Assertions.assertEquals(result.getHtmlCode(), readFile(dir, "index.html"));
         Mockito.verify(aiCodeGeneratorService, Mockito.never()).generateMultiFileCode(Mockito.anyString());
     }
@@ -83,9 +87,9 @@ class AiCodeGeneratorFacadeSaveTest {
         result.setJsCode("console.log('hi');");
         Mockito.when(aiCodeGeneratorService.generateMultiFileCode(PROMPT)).thenReturn(result);
 
-        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.MULTI_FILE));
+        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId));
 
-        Assertions.assertTrue(dir.getName().startsWith(CodeGenTypeEnum.MULTI_FILE.getValue() + "_"), "目录前缀应为 multi_file_");
+        Assertions.assertEquals("multi_file_" + appId, dir.getName(), "目录名应包含传入的应用 ID");
         Assertions.assertEquals(result.getHtmlCode(), readFile(dir, "index.html"));
         Assertions.assertEquals(result.getCssCode(), readFile(dir, "style.css"));
         Assertions.assertEquals(result.getJsCode(), readFile(dir, "script.js"));
@@ -97,7 +101,7 @@ class AiCodeGeneratorFacadeSaveTest {
         result.setHtmlCode("<html></html>");
         Mockito.when(aiCodeGeneratorService.generateMultiFileCode(PROMPT)).thenReturn(result);
 
-        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.MULTI_FILE));
+        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId));
 
         // 缺失的代码块写为空文件
         Assertions.assertEquals("", readFile(dir, "style.css"));
@@ -109,7 +113,7 @@ class AiCodeGeneratorFacadeSaveTest {
         Mockito.when(aiCodeGeneratorService.generateHtmlCode(PROMPT)).thenReturn(null);
 
         Assertions.assertThrows(BizException.class,
-                () -> aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML));
+                () -> aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId));
 
         // 校验在建目录之前，结果为空时不应建目录
         Assertions.assertTrue(newDirs().isEmpty(), "结果为空时不应建目录");
@@ -118,7 +122,33 @@ class AiCodeGeneratorFacadeSaveTest {
     @Test
     void nullType_throwsBizException() {
         Assertions.assertThrows(BizException.class,
-                () -> aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, null));
+                () -> aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, null, appId));
+        Mockito.verifyNoInteractions(aiCodeGeneratorService);
+    }
+
+    @Test
+    void sameApp_saveAgain_reusesDirectoryAndOverwritesFile() {
+        HtmlCodeResult first = new HtmlCodeResult();
+        first.setHtmlCode("<html>第一版</html>");
+        HtmlCodeResult second = new HtmlCodeResult();
+        second.setHtmlCode("<html>第二版</html>");
+        Mockito.when(aiCodeGeneratorService.generateHtmlCode(PROMPT)).thenReturn(first, second);
+
+        File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId));
+        File updatedDir = aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId);
+
+        Assertions.assertEquals(dir, updatedDir, "同一应用同一类型应复用目录");
+        Assertions.assertEquals(1, newDirs().size(), "重复保存不应新建额外目录");
+        Assertions.assertEquals(second.getHtmlCode(), readFile(dir, "index.html"));
+    }
+
+    @Test
+    void nullAppId_throwsBeforeCallingModel() {
+        BizException e = Assertions.assertThrows(BizException.class,
+                () -> aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, null));
+
+        Assertions.assertEquals("应用 ID 为空", e.getMessage());
+        Assertions.assertTrue(newDirs().isEmpty(), "应用 ID 为空时不应建目录");
         Mockito.verifyNoInteractions(aiCodeGeneratorService);
     }
 

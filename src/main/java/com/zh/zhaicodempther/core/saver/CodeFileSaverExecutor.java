@@ -28,13 +28,14 @@ public class CodeFileSaverExecutor {
      *
      * @param codeResult      代码结果（HtmlCodeResult / MultiFileCodeResult）
      * @param codeGenTypeEnum 生成类型
+     * @param appId           应用 ID
      * @return 保存的文件目录
      */
-    public static File executeSaver(Object codeResult, CodeGenTypeEnum codeGenTypeEnum) {
+    public static File executeSaver(Object codeResult, CodeGenTypeEnum codeGenTypeEnum, Long appId) {
         ThrowUtils.throwIf(codeGenTypeEnum == null, ErrorCode.BAD_REQUEST, "生成类型为空");
         return switch (codeGenTypeEnum) {
-            case HTML -> HTML_CODE_FILE_SAVER.saveCode((HtmlCodeResult) codeResult);
-            case MULTI_FILE -> MULTI_FILE_CODE_FILE_SAVER.saveCode((MultiFileCodeResult) codeResult);
+            case HTML -> HTML_CODE_FILE_SAVER.saveCode((HtmlCodeResult) codeResult, appId);
+            case MULTI_FILE -> MULTI_FILE_CODE_FILE_SAVER.saveCode((MultiFileCodeResult) codeResult, appId);
             default -> throw new BizException(ErrorCode.BAD_REQUEST, "不支持的保存类型：" + codeGenTypeEnum.getValue());
         };
     }

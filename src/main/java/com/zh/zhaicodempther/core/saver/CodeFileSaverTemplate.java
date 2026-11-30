@@ -1,7 +1,6 @@
 package com.zh.zhaicodempther.core.saver;
 
 import cn.hutool.core.io.FileUtil;
-import cn.hutool.core.util.IdUtil;
 import cn.hutool.core.util.StrUtil;
 import com.zh.zhaicodempther.constant.AppConstant;
 import com.zh.zhaicodempther.exception.ErrorCode;
@@ -28,13 +27,14 @@ public abstract class CodeFileSaverTemplate<T> {
      * 模板方法：保存代码结果
      *
      * @param result 代码结果
+     * @param appId  应用 ID
      * @return 保存的文件目录
      */
-    public final File saveCode(T result) {
+    public final File saveCode(T result, Long appId) {
         // 1. 校验输入
         validateInput(result);
         // 2. 建唯一目录
-        String baseDirPath = buildUniqueDir();
+        String baseDirPath = buildUniqueDir(appId);
         // 3. 写文件
         saveFiles(result, baseDirPath);
         // 4. 返回目录
@@ -49,13 +49,15 @@ public abstract class CodeFileSaverTemplate<T> {
     }
 
     /**
-     * 构建文件唯一路径：tmp/code_output/bizType_雪花 ID
+     * 构建应用代码路径：tmp/code_output/bizType_appId，同一应用同一类型复用目录
      *
+     * @param appId 应用 ID
      * @return 文件保存路径
      */
-    protected final String buildUniqueDir() {
+    protected final String buildUniqueDir(Long appId) {
+        ThrowUtils.throwIf(appId == null, ErrorCode.BAD_REQUEST, "应用 ID 为空");
         String bizType = getCodeType().getValue();
-        String uniqueDirName = StrUtil.format("{}_{}", bizType, IdUtil.getSnowflakeNextIdStr());
+        String uniqueDirName = StrUtil.format("{}_{}", bizType, appId);
         String dirPath = FILE_SAVE_ROOT_DIR + File.separator + uniqueDirName;
         FileUtil.mkdir(dirPath);
         return dirPath;
