@@ -159,7 +159,7 @@ public class AppController {
         ThrowUtils.throwIf(id == null || id <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
         User loginUser = userService.getLoginUser(request);
         checkOwnApp(id, loginUser);
-        boolean result = appService.removeById(id);
+        boolean result = appService.deleteApp(id);
         ThrowUtils.throwIf(!result, ErrorCode.INTERNAL_SERVER_ERROR, "删除应用失败");
         return Result.ok(true);
     }
@@ -232,7 +232,7 @@ public class AppController {
     public Result<Boolean> deleteAppByAdmin(@PathVariable Long id) {
         ThrowUtils.throwIf(id == null || id <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
         ThrowUtils.throwIf(appService.getById(id) == null, ErrorCode.DATA_NOT_FOUND, "应用不存在");
-        boolean result = appService.removeById(id);
+        boolean result = appService.deleteApp(id);
         ThrowUtils.throwIf(!result, ErrorCode.INTERNAL_SERVER_ERROR, "删除应用失败");
         return Result.ok(true);
     }

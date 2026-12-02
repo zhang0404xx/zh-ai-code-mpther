@@ -3,7 +3,7 @@
 > 本文件说明项目目录结构、各文件职责、类与 Bean 的职责边界，以及配置项与对外端点。
 > **维护约定**：新增/删除/重命名文件、新增类或 Bean、调整配置项与端点时，同步更新本文件，并在 [changelog.md](changelog.md) 记录变更；若有功能 / 链路新增，同步更新 [project-guide.md](project-guide.md)（无新增则不改）。
 >
-> 最后更新：2026-11-30
+> 最后更新：2026-12-01
 
 ## 一、技术栈
 
@@ -34,7 +34,8 @@ zh-ai-code-mpther
 │   ├── file-class-reference.md         # 本文件
 │   └── project-guide.md                # 项目讲解（功能串成完整链路）
 ├── sql/
-│   └── create_table.sql                # 建表脚本（user / app / chat_history）
+│   ├── create_table.sql                # 建表脚本（user / app / chat_history）
+│   └── chat_history_upgrade.sql        # 已有历史表升级（手动执行一次）
 ├── src/main/java/com/zh/zhaicodempther/
 │   ├── ZhAiCodeMptherApplication.java  # 启动类
 │   ├── ai/
@@ -67,7 +68,7 @@ zh-ai-code-mpther
 │   │   └── Knife4jConfig.java          # 接口文档配置
 │   ├── controller/
 │   │   ├── AppController.java          # 应用管理、SSE 生成与部署（用户 8 个 + 管理员 4 个）
-│   │   ├── ChatHistoryController.java  # 会话历史 CRUD 接口（生成）
+│   │   ├── ChatHistoryController.java  # 应用游标历史、管理员分页（受控只读接口）
 │   │   ├── DemoController.java         # 分页/删除/异常示例接口
 │   │   ├── FileController.java         # 图片上传与公开访问（/file/upload、/file/images/{filename}）
 │   │   ├── HealthController.java       # 健康检查接口
@@ -86,8 +87,9 @@ zh-ai-code-mpther
 │   │   └── impl/                       # 三个 ServiceImpl（继承 ServiceImpl<Mapper, Entity>）
 │   ├── model/
 │   │   ├── UserVO.java                 # 用户视图对象（示例）
-│   │   ├── dto/                        # 请求对象（app/ 含 AppAddRequest / AppUpdateRequest / AppAdminUpdateRequest / AppQueryRequest / AppDeployRequest）
-│   │   ├── vo/                         # 视图对象（含 AppVo）
+│   │   ├── dto/                        # app/ 请求；chatHistory/ 含 ChatHistoryAppQueryRequest / ChatHistoryQueryRequest
+│   │   ├── enums/                      # UserRoleEnum / CodeGenTypeEnum / ChatHistoryMessageTypeEnum
+│   │   ├── vo/                         # 视图对象（含 AppVo / ChatHistoryVo / ChatHistoryPageVo）
 │   │   └── entity/                     # 实体（App / ChatHistory / User）
 │   ├── exception/
 │   │   ├── ErrorCode.java              # 错误码枚举
@@ -105,6 +107,9 @@ zh-ai-code-mpther
     ├── core/AiCodeGeneratorFacadeStreamTest.java # 门面流式单元测试（Mock AI 服务，校验透传 / 解析落盘 / 异常）
     ├── controller/FileUploadAndAppUpdateTest.java # 上传 URL → 图片访问 → 封面更新，20 个隔离用例
     ├── service/impl/AppServiceImplDeployTest.java # HTTP 部署与服务测试（Mock 登录和数据库，真实复制隔离文件）
+    ├── service/impl/ChatHistoryServiceImplTest.java # 历史服务、游标及 SQL 条件（12 例）
+    ├── service/impl/AppServiceImplChatHistoryTest.java # 流式持久化及关联删除（14 例）
+    ├── controller/ChatHistoryControllerTest.java # MockMvc + 真实权限切面（8 例）
     └── ai/AiCodeGeneratorServiceTest.java  # AI 生成测试（真实调用 DeepSeek）
 ```
 
@@ -443,11 +448,11 @@ zh-ai-code-mpther
 | `GET /api/app/chat/gen/code` | `@AuthCheck` | 必填 Query：`appId` / `prompt` | `Flux<ServerSentEvent<String>>`（SSE，片段为 `{"d":"..."}`，结束发 `event:done`） | `appId` 必须为正数、`prompt` 非空白；服务校验应用存在且属于当前用户 |
 | `POST /api/app/deploy` | `@AuthCheck` | JSON：`AppDeployRequest`（`appId`） | `Result<String>`（部署 URL） | ID 必须为正数，仅创建者可部署；复用部署服务复制资源并更新部署信息 |
 | `PUT /api/app/update` | `@AuthCheck` | `AppUpdateRequest`（`id` / `appName` / `cover` / `updateTime`） | `Result<Boolean>` | 至少提供一个更新字段，支持仅封面更新；不存在 `10001`，非本人 `40300` |
-| `DELETE /api/app/delete/{id}` | `@AuthCheck` | 路径 `id` | `Result<Boolean>` | 同上归属校验；逻辑删除 |
+| `DELETE /api/app/delete/{id}` | `@AuthCheck` | 路径 `id` | `Result<Boolean>` | 同上归属校验；事务关联逻辑删除应用和历史 |
 | `GET /api/app/get/vo/{id}` | `@AuthCheck` | 路径 `id` | `Result<AppVo>` | 不存在 `10001` |
 | `GET /api/app/my/list/page/vo` | `@AuthCheck` | `AppQueryRequest`（仅用 `pageNum` / `pageSize` / `appName`） | `Result<PageResult<AppVo>>` | `pageSize > 20` 返回 `40000`；`userId` 固定为当前用户 |
 | `GET /api/app/good/list/page/vo` | `@AuthCheck` | 同上 | 同上 | `pageSize > 20` 返回 `40000`；`priority` 固定为 `AppConstant.GOOD_APP_PRIORITY`（99） |
-| `DELETE /api/app/admin/delete/{id}` | ADMIN | 路径 `id` | `Result<Boolean>` | 任意应用；不存在 `10001` |
+| `DELETE /api/app/admin/delete/{id}` | ADMIN | 路径 `id` | `Result<Boolean>` | 任意应用；不存在 `10001`；同样关联删除历史 |
 | `PUT /api/app/admin/update` | ADMIN | `AppAdminUpdateRequest`（`id` / `appName` / `cover` / `priority`） | `Result<Boolean>` | 三个字段全为 `null` 返回 `40000`；`null` 字段不更新 |
 | `GET /api/app/admin/list/page/vo` | ADMIN | `AppQueryRequest`（除时间外全部字段） | `Result<PageResult<AppVo>>` | 无 20 条限制，受 `PageQuery` 上限 100 约束 |
 | `GET /api/app/admin/get/vo/{id}` | ADMIN | 路径 `id` | `Result<AppVo>` | 不存在 `10001` |
@@ -458,13 +463,14 @@ zh-ai-code-mpther
 | `getAppVo(App)` | 复制字段并按 `userId` 查创建者，经 `UserService#getUserVo` 脱敏 |
 | `getAppVoList(List<App>)` | `listByIds` 一次查出全部创建者再组装，避免 N+1 |
 | `getQueryWrapper(AppQueryRequest)` | `id` / `codeGenType` / `deployKey` / `priority` / `userId` 用 `eq`，`appName` / `cover` / `initPrompt` 用 `like`；值为空不参与；默认 `createTime` 倒序 |
-| `chatToGenCode(Long appId, String prompt, User loginUser)` | 仅应用创建者可调用；将 `app.codeGenType` 转为枚举，转交门面并返回 `Flux<String>`，由 SSE Controller 调用 |
+| `chatToGenCode(Long appId, String prompt, User loginUser)` | 仅创建者；订阅时先提交用户消息，透传门面片段，完整回复保存 `ai`，异常 / 空回复 / 取消保存 `ai_error`；返回 `Flux<String>` |
+| `deleteApp(Long appId)` | `@Transactional` 锁定应用记录，逻辑删除应用及全部历史，任一步失败回滚；两个删除入口统一调用 |
 | `deployApp(Long appId, User loginUser)` | 仅创建者可部署；复用或生成六位字母数字标识，把生成目录递归复制到 `tmp/code_deploy/{deployKey}/`，更新 `deployKey` / `deployedTime`，返回部署访问 URL |
 
 - **部署规则**：源目录为 `tmp/code_output/{codeGenType}_{appId}/`，必须存在 `index.html`；新标识检查数据库及目录占用（最多 10 次），已有标识校验六位字母数字。重复部署覆盖同名文件、不嵌套源目录、不清理多余旧文件；复制或更新失败抛 `INTERNAL_SERVER_ERROR`，文件与数据库非原子操作，查重不保证多实例并发唯一性。
 - **部署访问前缀**：`AppConstant.CODE_DEPLOY_HOST = http://localhost:8123/api/static/deploy`；修改部署环境的域名、端口或 context-path 时需同步修改此常量。部署测试 `AppServiceImplDeployTest` 共 15 例，登录查询及数据库模拟、文件真实复制；MockMvc 验证 POST 入口、统一异常响应和 GET 部署资源，不加载 AOP，未启动服务或调用模型。
 - **对话生成校验**：无效应用 ID、空白提示词或非法生成类型返回 `BAD_REQUEST`，无登录用户返回 `UNAUTHORIZED`，应用不存在返回 `DATA_NOT_FOUND`，非创建者返回 `FORBIDDEN`。参数绑定先于权限切面，`@AuthCheck` 先于方法体执行；未登录时不会进入方法体校验。
-- **SSE 响应**：正常流使用 `text/event-stream`，不包 `Result`；每个片段以 `JSONUtil` 封装为 `data:{"d":"片段"}`（保留空格 / 换行），流结束追加 `event:done`（空 `data`），前端收到后应主动关闭 `EventSource` 防止自动重连；流开始前的异常由全局处理器返回 JSON `Result`（当前 HTTP 400）。未实现 ChatMemory 或对话历史恢复。
+- **SSE 响应**：正常流使用 `text/event-stream`，不包 `Result`；每个片段以 `JSONUtil` 封装为 `data:{"d":"片段"}`（保留空格 / 换行），流结束追加 `event:done`（空 `data`），前端收到后应主动关闭 `EventSource` 防止自动重连；流开始前的异常由全局处理器返回 JSON `Result`（当前 HTTP 400）。已通过历史查询恢复展示，但未将历史作为 ChatMemory 输入模型。
 - **部署请求**：`model/dto/app/AppDeployRequest` 使用 Lombok `@Data`，仅含 `Long appId`（支持字符串或数字绑定）；Controller 校验非空且为正数，取当前登录用户后调用服务。未登录 `40100`、非创建者 `40300`、不存在应用 `10001`、未生成代码 `10003`，当前均以 HTTP 400 + JSON `Result` 返回。
 - **DTO / VO**：`AppQueryRequest extends PageQuery`，可直接以 `@ParameterObject` 绑定 Query 参数；`AppVo` 不含 `editTime` / `isDelete`，
   附带 `UserVo user`
@@ -510,6 +516,31 @@ zh-ai-code-mpther
 - **URL**：`zh.upload.base-url` 空时使用请求域名、端口与 context-path；配置时视为完整访问前缀（含 `/api`），去除尾 `/` 后追加 `/file/images/{filename}`。返回 URL 长度限制为 512，与数据库 `cover` 一致。
 - **边界**：本地目录默认相对于启动工作目录，重启后文件保留但需持久化与备份；多实例需共享存储或改用对象存储。上传与应用更新是两个独立请求，更新失败或封面替换不会自动清理旧图片；没有新增数据库表或 Maven 依赖。
 - **测试**：`controller/FileUploadAndAppUpdateTest` 20 例，Mock 登录和数据库，真实保存 JUnit 临时目录；MockMvc 验证上传 → 图片访问 → 封面更新及参数 / 权限 / 时间 / 失败分支，不加载 AOP 或启动服务。
+
+### 3.28 ChatHistory 模块
+
+- **路径**：`controller/ChatHistoryController.java`、`service/ChatHistoryService.java`、`service/impl/ChatHistoryServiceImpl.java`、`mapper/ChatHistoryMapper.java`、`model/entity/ChatHistory.java`；保留 MyBatis-Flex / Lombok / `@Resource` 风格。
+- **消息类型**：`model/enums/ChatHistoryMessageTypeEnum`：`USER("user")`、`AI("ai")`、`AI_ERROR("ai_error")`。实体仍使用字符串列，兼容已有数据；AI 消息的 `userId` 为本轮发起者。
+- **请求对象**：`model/dto/chatHistory/ChatHistoryAppQueryRequest` 含 `appId` / `beforeId`，应用查询固定每批 10 条；`ChatHistoryQueryRequest extends PageQuery` 含 `id` / `appId` / `userId` / `message` / `messageType` / `startTime` / `endTime`，时间按 ISO 8601 绑定，不采用客户端排序。
+- **视图**：`ChatHistoryVo` 只含 `id` / `message` / `messageType` / `appId` / `userId` / `createTime`；`ChatHistoryPageVo`（record）含 `list` / `hasMore` / `nextCursor`，批内按时间及 ID 升序返回。Long ID / 游标沿用全局字符串序列化。
+
+| 接口 | 权限 | 入参 | 返回 |
+|---|---|---|---|
+| `GET /api/chatHistory/app/list/page/vo` | 登录 + 应用创建者或 ADMIN | 必填 `appId`，可选 `beforeId` | `Result<ChatHistoryPageVo>` |
+| `GET /api/chatHistory/admin/list/page/vo` | ADMIN | `ChatHistoryQueryRequest`，默认 10 条，上限 100 | `Result<PageResult<ChatHistoryVo>>` |
+
+| Service 方法 | 职责 |
+|---|---|
+| `addChatMessage(Long appId, String message, ChatHistoryMessageTypeEnum, Long userId)` | 短事务锁定有效应用行，校验并保存消息；与应用删除互斥；写入失败抛异常 |
+| `listAppChatHistory(ChatHistoryAppQueryRequest, User)` | 服务层校验归属 / 管理员，拒绝跨应用游标；按 `(createTime, id)` 查询游标前记录，降序取 11 条后保留 10 条、反转 |
+| `getQueryWrapper(ChatHistoryQueryRequest)` | 受控筛选、校验类型及时间范围，固定 `createTime DESC, id DESC` |
+| `getChatHistoryVoList(List<ChatHistory>)` | BeanUtil 复制至 VO，空列表返回空集合 |
+| `removeByAppId(Long)` | 关联逻辑删除，零条也成功；由持有应用行锁的应用删除事务调用 |
+
+- **流式持久化**：`AppServiceImpl` 每次订阅独立缓冲，先提交 `user`，完成时提交完整 `ai`；异常 / 空回复 / 取消用 `ai_error` 保留片段和错误说明，第三方详细异常仅进日志。失败记录自身保存失败时记录日志并保留原异常；数据库不可用、进程崩溃或应用已删除时不保证补写错误记录。
+- **边界**：移除旧 `save` / `remove` / `update` / `list` / `getInfo` / `page` 六个路由，不开放手工修改历史。查询不自动生成代码；只允许创建者在成功查询为空后发送初始化提示词。历史展示不等于模型 ChatMemory；门面文件保存异常仍按原契约记日志。
+- **SQL**：消息使用 `MEDIUMTEXT`；索引 `idx_appId_createTime(appId, isDelete, createTime, id)` 与 `idx_createTime(isDelete, createTime, id)` 支持两类排序。已有库需备份后手动执行 `sql/chat_history_upgrade.sql` 一次，新库用 `create_table.sql`。
+- **验证**：新增 34 例与既有 51 例全部通过；MockMvc 加真实权限切面，数据库 / 模型模拟，未运行真实 MySQL 事务或并发锁验证，未启动服务。
 
 ## 四、application.yml 配置项
 
@@ -571,6 +602,8 @@ zh-ai-code-mpther
 | 已部署网站 | `GET http://localhost:8123/api/static/deploy/{deployKey}/`（六位字母数字，无需登录；URL 由部署接口返回） |
 | 图片上传 | `POST http://localhost:8123/api/file/upload`，multipart 字段 `file`（需登录，PNG / JPEG ≤ 5MB，返回 URL） |
 | 上传图片访问 | `GET http://localhost:8123/api/file/images/{filename}`（无需登录，URL 可直接赋给 `cover`） |
+| 应用对话历史 | `GET /api/chatHistory/app/list/page/vo?appId=应用ID&beforeId=游标`（首次不传 beforeId，仅创建者或 admin） |
+| 管理员历史监管 | `GET /api/chatHistory/admin/list/page/vo?pageNum=1&pageSize=10&appId=应用ID&messageType=ai_error`（筛选可选，仅 admin） |
 
 ## 六、依赖清单（pom.xml）
 
@@ -614,5 +647,5 @@ $env:JAVA_HOME='D:\Java\jdk21'
 
 - `HealthController.check()` 改为 `public` 并返回 `Result.ok("ok")`
 - 确定错误码与 HTTP 状态的映射方案（当前全部 400，见 pitfalls P-16）
-- 业务层：生成器已覆盖实体 / Mapper / Service 骨架，Controller 与 DTO/VO 需按 `Result` + `PageQuery` 约定手写（App 已完成，ChatHistory 待做）
+- 业务层：User / App / ChatHistory 已按受控查询与统一响应打通；ChatMemory 尚未接入，持久化历史目前用于展示与监管
 - 鉴权方案（若引入 JWT，需在 `Knife4jConfig` 增补 `SecurityScheme`）

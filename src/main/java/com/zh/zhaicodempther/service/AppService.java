@@ -27,6 +27,13 @@ public interface AppService extends IService<App> {
     long createApp(AppAddRequest appAddRequest, User loginUser);
 
     /**
+     * 在同一事务中逻辑删除应用及其全部对话历史，调用前由入口校验操作权限。
+     * @param appId 应用 ID
+     * @return 删除成功
+     */
+    boolean deleteApp(Long appId);
+
+    /**
      * 将应用实体转换为应用视图（附带脱敏后的创建者信息）
      * @param app 应用实体
      * @return 应用视图，app 为 null 时返回 null

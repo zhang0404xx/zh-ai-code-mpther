@@ -3,9 +3,32 @@
 > 记录本项目的所有变更（遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，日期格式 `YYYY-MM-DD`）。
 > **维护约定**：任何依赖、配置、类结构、接口的增删改，都在本文件对应日期下新增条目，并同步更新 [file-class-reference.md](file-class-reference.md)；若涉及问题排查，另记入 [pitfalls.md](pitfalls.md)；若有功能 / 链路新增，同步更新 [project-guide.md](project-guide.md)（无新增则不改）。
 >
-> 最后更新：2026-11-30
+> 最后更新：2026-12-01
 
 ## [未发布]
+
+### 新增（Added，2026-12-01）
+
+#### ChatHistory 对话历史模块
+
+- 新增 `ChatHistoryMessageTypeEnum`：`user` / `ai` / `ai_error`，兼容旧消息类型，失败或取消单独标记为 AI 错误消息。
+- 新增 `ChatHistoryAppQueryRequest`、`ChatHistoryQueryRequest`、`ChatHistoryVo`、`ChatHistoryPageVo`；应用历史每次固定 10 条，按 `createTime + id` 复合游标向前加载，多查一条判断 `hasMore`，批内升序返回，`nextCursor` 作为下次 `beforeId`。
+- `GET /api/chatHistory/app/list/page/vo?appId=...&beforeId=...` 仅创建者或管理员可见；`GET /api/chatHistory/admin/list/page/vo` 按创建时间 / ID 降序分页所有应用，支持应用、用户、内容、类型及 ISO 时间范围筛选，沿用 `PageQuery` 上限 100。
+- 新增 `sql/chat_history_upgrade.sql`，供已有数据库备份后手动执行一次；消息改为 `MEDIUMTEXT`，避免完整代码回复超过 TEXT 的 64KB 限制，两个排序索引补齐逻辑删除列与 ID。新库直接使用更新后的 `create_table.sql`；本次未执行数据库变更。
+
+### 变更（Changed，2026-12-01）
+
+- 移除 ChatHistory 生成器的六个未鉴权裸 CRUD 路由，查询统一返回 `Result` + VO；不向客户端开放伪造消息、修改或单独删除历史的接口。
+- `AppServiceImpl#chatToGenCode` 在订阅时先提交用户消息，完整回复后保存一条 AI 消息；同步调用异常、流异常、空回复、回复保存失败及订阅取消记录 `ai_error`，保留已有片段。第三方原始异常只进日志，历史保存异常类型和通用提示；已保存用户消息不因 AI 失败回滚。阻塞 JDBC 回调使用 `boundedElastic`。
+- 新增事务方法 `AppService#deleteApp`，用户 / 管理员两个删除入口均改为调用该方法；应用及历史在同一事务中关联逻辑删除，没有历史也可删除。消息写入和应用删除锁定同一应用行，删除后拒绝异步回复新建历史；不在模型调用期间持有事务。
+- 查询历史本身不调用模型。前端先查询，只有创建者查询成功且 `list` 为空才自动发送 `initPrompt`；查询被拒绝或失败时不能当作空历史，管理员查看他人应用也不能发起生成。持久化历史未作为 ChatMemory 传给模型；门面的文件保存异常日志契约与 SSE 传输协议未改动。
+
+### 验证（Verified，2026-12-01）
+
+- JDK 21 编译并运行 `ChatHistoryServiceImplTest`（12 例）、`AppServiceImplChatHistoryTest`（14 例）、`ChatHistoryControllerTest`（8 例），与上传 / 部署 / 门面既有 51 例回归合计 **85 例全部通过**，`BUILD SUCCESS`。
+- MockMvc 加真实 `AuthCheckAspect` 验证登录 / 管理员权限、创建者隔离、Query 绑定、VO 返回、旧 CRUD 路由不再映射和两个应用删除入口；服务测试覆盖时间相同的 ID 游标、跨应用游标、最新 10 条、空历史、消息完整拼接、失败 / 取消及关联删除顺序。
+- 修复 MyBatis-Flex `and` / `or` 的 LambdaGetter 与 Consumer 重载歧义：嵌套条件改用无返回值代码块 Lambda；执行干净构建排除 IDE 增量编译的错误字节码。
+- 数据库和生成门面模拟，未连接真实 MySQL、执行升级脚本、调用模型或启动后台服务；数据库事务回滚和并发行锁未做真实数据库实测。
 
 ### 新增（Added，2026-11-30）
 

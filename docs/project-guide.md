@@ -6,12 +6,12 @@
 > - 需要更新：新增 / 变更接口端点、新业务链路或主线环节打通（如 5.2 中的项）、鉴权规则变化、新增支撑能力、第七节问题被修复或新发现
 > - 不更新：仅类内部细节、依赖版本、配置项微调、纯排错记录——这些只改其他三份文档
 >
-> 最后更新：2026-11-30
+> 最后更新：2026-12-01
 
 ## 一、一句话说明
 
 `zh-ai-code-mpther` 是一个 **AI 零代码应用生成平台** 的后端：用户注册登录后，用自然语言描述需求，由大模型生成 HTML / 多文件网站代码。
-目前已完成「用户体系 + 权限 + 统一请求处理 + 应用管理 + 封面图片上传 + AI 代码生成能力」，**AI 能力已接入应用 SSE 接口**（见第五节）；部署 HTTP 入口、部署服务与静态访问已接通，ChatMemory 与对话历史尚未接通。
+目前已完成「用户体系 + 权限 + 统一请求处理 + 应用管理 + 封面图片上传 + AI 代码生成 + 对话历史」，**AI 能力已接入应用 SSE 接口**（见第五节）；部署 HTTP 入口、部署服务与静态访问已接通。历史用于恢复展示与管理员监管，尚未作为 ChatMemory 输入模型。
 
 | 维度 | 现状 |
 |---|---|
@@ -53,6 +53,7 @@ ai/           AiCodeGeneratorService（LangChain4j 代理）→ DeepSeek API
 | 业务 | `UserController` → `UserServiceImpl` → `UserMapper` | 注册、登录、登录态、注销、用户查询 |
 | 业务 | `AppController` → `AppServiceImpl` → `AppMapper` | 应用创建、封面更新、归属校验、精选 / 我的 / 管理员分页、`AppVo` 附带创建者 |
 | 文件 | `FileController` → `FileUploadService` | 校验并保存图片，提供公开 URL，调用方赋给应用 `cover` |
+| 历史 | `ChatHistoryController` → `ChatHistoryServiceImpl` → `ChatHistoryMapper` | 受控游标加载与监管分页；生成时自动记录消息，删除应用时关联清理 |
 | AI | `AiCodeGeneratorServiceFactory` → `AiCodeGeneratorService` → `HtmlCodeResult` / `MultiFileCodeResult` | 调 DeepSeek 生成代码，结果解析为 POJO |
 | AI | `AiCodeGeneratorFacade` → `CodeFileSaver` | 门面按类型调用生成并落盘到 `tmp/code_output/{bizType}_{雪花ID}/` |
 | 工具 | `MyBatisFlexGenerator` | 按表生成 entity / mapper / service / controller 骨架 |
@@ -147,9 +148,9 @@ sequenceDiagram
 
 | 注解写法 | 含义 | 当前使用位置 |
 |---|---|---|
-| 无注解 | 匿名可访问 | `register` / `login` / `get/login` / `logout`、Demo、Health、`/chatHistory/*` |
-| `@AuthCheck` | 登录即可（默认 `mustRole = USER`） | `GET /user/get/vo/{id}`、`GET /user/list/page/vo`、`/app` 下非 `admin/` 的 8 个接口（含 SSE 生成与部署）、`POST /file/upload`；图片 GET 无需登录 |
-| `@AuthCheck(mustRole = ADMIN)` | 仅管理员 | `/user/save`、`remove/{id}`、`update`、`list`、`getInfo/{id}`、`page`；`/app/admin/*` 4 个接口 |
+| 无注解 | 匿名可访问 | `register` / `login` / `get/login` / `logout`、Demo、Health、公开图片和静态网站 |
+| `@AuthCheck` | 登录即可（默认 `mustRole = USER`） | 用户脱敏查询、`/app` 用户接口、`POST /file/upload`；`/chatHistory/app/list/page/vo` 还需校验应用创建者或管理员 |
+| `@AuthCheck(mustRole = ADMIN)` | 仅管理员 | 用户 CRUD、`/app/admin/*` 4 个接口、`/chatHistory/admin/list/page/vo` |
 
 判定规则（`UserRoleEnum`）：`USER=10`、`ADMIN=100`，**用户等级 ≥ 要求等级即放行**；数据库里出现未知角色值一律拒绝。
 
@@ -212,7 +213,7 @@ Invoke-RestMethod -Method Post "$base/user/logout" -WebSession $s
 3. **精选**：`priority = AppConstant.GOOD_APP_PRIORITY`（99）即为精选，由管理员通过 `admin/update` 设置
 4. **查询**：`AppServiceImpl#getQueryWrapper` 统一构造条件（方法引用取列名，空值不参与，`createTime` 倒序）；用户接口在 Controller
    里只拷贝 `appName`，再由后端固定 `userId` 或 `priority`，前端传其他条件无效
-5. **响应**：`AppVo` 附带 `user`（创建者 `UserVo`），列表用 `listByIds` 批量查创建者；删除为逻辑删除
+5. **响应与删除**：`AppVo` 附带 `user`（创建者 `UserVo`），列表批量查创建者。用户 / 管理员删除均调用事务方法 `deleteApp`，锁定应用行后关联逻辑删除应用和全部历史；无历史也可删除，删除后拒绝异步回复重新写入历史。生成时不持有长事务。
 
 ### 4.8 上传图片 → 更新应用封面
 
@@ -232,6 +233,29 @@ Invoke-RestMethod -Method Post "$base/user/logout" -WebSession $s
 - 仍需应用归属校验，只能更新自己的应用；`cover: null` 保留原封面，`cover: ""` 清除封面。上传成功不会自动修改应用，必须完成第二次更新请求。
 - 上传与应用更新是独立操作，旧封面文件及更新失败后的上传文件不自动清理；本地存储需持久化与备份，多实例需共享存储。此入口为公开封面，不适用于隐私文件。
 - 验证：20 个隔离测试真实保存临时图片，MockMvc 贯通上传 → GET URL → 赋给 `cover` 更新，覆盖异常图片、时间绑定与归属等；与既有回归测试共 51 例通过。未启动服务或连接真实数据库，也未加载 AOP。
+
+### 4.9 应用对话历史：先恢复，再决定是否初始化
+
+1. 进入应用页面，携带 Session 请求 `GET /api/chatHistory/app/list/page/vo?appId=应用ID`。仅应用创建者或管理员可读取；普通用户看他人应用时返回 `40300`，不能把拒绝当作空历史触发生成。
+2. 首次查询取最新 10 条，批内按 `createTime` / `id` 升序展示。消息类型 `user` 为用户、`ai` 为成功回复、`ai_error` 为失败或中断，AI 消息的 `userId` 关联本轮发起者。查询不会调用模型。
+3. 返回 `hasMore` / `nextCursor`：还有历史时，把 `nextCursor` 原样传为 `beforeId`，请求更多历史，将返回批次插到消息列表前部。服务端查询 `(createTime < 游标时间) OR (同一时间 AND id < 游标ID)`，并整体限定 `appId`，不会因同一秒多条消息漏查。
+4. **只有创建者查询成功且 `data.list` 为空**时，前端才发送应用 `initPrompt`。有历史直接展示；请求失败 / 被拒绝均不自动生成；管理员查看他人应用只能读取，不能生成。前端应关闭已完成或失败的 `EventSource`，防止自动重连重发本轮消息。
+5. 管理员监管：`GET /api/chatHistory/admin/list/page/vo?pageNum=1&pageSize=10`，可选 `appId` / `userId` / `messageType` / `message` / `startTime` / `endTime`，时间为 ISO 8601；固定按创建时间及 ID 降序，每页最多 100 条，返回 `Result<PageResult<ChatHistoryVo>>`。
+6. 已有库备份后手动执行 `sql/chat_history_upgrade.sql` 一次，扩展消息列为 `MEDIUMTEXT` 并补齐排序索引；新库直接用 `create_table.sql`。逻辑删除沿用项目风格，不等于物理清理磁盘空间。
+
+响应示意（ID 沿用全局字符串格式）：
+
+```json
+{
+  "code": 0,
+  "message": "成功",
+  "data": {
+    "list": [{"id": "123", "appId": "100", "userId": "1", "message": "消息内容", "messageType": "user", "createTime": "2026-12-01T12:00:00"}],
+    "hasMore": true,
+    "nextCursor": "123"
+  }
+}
+```
 
 ## 五、AI 代码生成链路
 
@@ -301,17 +325,17 @@ aiCodeGeneratorFacade.generateAndSaveCodeStream(userMessage, CodeGenTypeEnum, ap
 
 ### 5.2 AI 接入业务主线的进度
 
-HTTP SSE 入口与业务服务层已接入流式生成，HTTP 部署入口、部署服务与部署副本访问已接通；ChatMemory 与对话历史尚未接通：
+HTTP SSE、对话历史存储 / 查询、部署与静态访问已接通；ChatMemory 尚未接入，持久化历史不自动成为模型上下文：
 
 | 目标环节 | 依赖的现有资产 | 现状 |
 |---|---|---|
 | 登录用户创建应用 | `app.initPrompt` / `codeGenType` / `userId`、`AppController` | ✅ 已打通：`POST /app/add` 绑定当前用户，应用管理接口见 4.7；`codeGenType` 暂固定 `multi_file` |
 | 按应用调用 AI 生成代码 | `AppService#chatToGenCode` → `AiCodeGeneratorFacade` | 校验入参和登录状态，查应用并确认归属，按 `app.codeGenType` 分发流式生成并透传 `appId` 落盘；HTTP 入口为 `GET /api/app/chat/gen/code` |
-| 保存对话历史 | `chat_history.message` / `messageType` / `appId` / `userId`、`ChatHistoryController` | 同样是裸 CRUD，无业务逻辑 |
-| 流式输出 | `generate*CodeStream`（`Flux<String>`）、`StreamingChatModel` | 门面 `generateAndSaveCodeStream` 已实现流式生成 + `CodeParserExecutor` 解析 + 落盘并实测；SSE Controller 直接返回 `Flux<String>` |
+| 保存对话历史 | `AppServiceImpl` → `ChatHistoryService` → `chat_history` | 订阅时先提交用户消息；完整回复存 `ai`，同步 / 流异常、空回复或取消存 `ai_error`；历史查询见 4.9 |
+| 流式输出 | `generate*CodeStream`（`Flux<String>`）、`StreamingChatModel` | 门面负责流式生成 / 解析 / 落盘；SSE Controller 包装 `Flux<ServerSentEvent<String>>`，片段为 `{"d":"..."}`，正常完成发 `done` |
 | 代码落盘与部署 | `app.deployKey` / `deployedTime`、`CodeFileSaverExecutor`、`AppService#deployApp`、`AppConstant.CODE_DEPLOY_ROOT_DIR` | 可经 `GET /api/static/{bizType}_{appId}/` 预览；部署服务复制代码并更新部署信息，入口为 `POST /api/app/deploy`，副本经 `GET /api/static/deploy/{deployKey}/` 访问 |
 
-当前 HTTP 链路：**登录 → 创建应用 → `GET /api/app/chat/gen/code?appId=应用ID&prompt=提示词` → SSE 文本流 → 流结束后解析 / 保存代码 → 预览 → `POST /api/app/deploy` → 浏览器打开返回的部署 URL**。生成提示词需 URL 编码，生成与部署请求须携带登录 Session Cookie；预览与部署网站访问无需登录。
+当前 HTTP 链路：**登录 → 创建应用 → 查询历史（创建者且为空才自动初始化）→ `GET /api/app/chat/gen/code?appId=应用ID&prompt=提示词` → 保存用户消息 → SSE 文本流 → 完成保存 AI 消息 / 异常记录错误 → 预览 → `POST /api/app/deploy` → 浏览器打开部署 URL**。生成提示词需 URL 编码，生成与部署请求须携带登录 Session Cookie；预览与部署网站访问无需登录。
 
 - 预览接口：`/static/{deployKey}` 无尾 `/` 时 301 补齐，`/` 结尾返回 `index.html`，同目录 `style.css` / `script.js` 按相对路径加载；越出生成目录或文件不存在返回 404。
 - 部署 HTTP 入口：`POST /api/app/deploy`，`Content-Type: application/json`，body `{"appId":"应用ID"}`（也支持数字）。`@AuthCheck` 校验登录，Controller 校验 ID 为正数并获取当前用户，调用部署服务，返回 `Result<String>`，`data` 为部署 URL。未登录 `40100`、非本人 `40300`、应用不存在 `10001`、尚未生成代码 `10003`；当前均为 HTTP 400 + JSON 错误体。
@@ -320,9 +344,9 @@ HTTP SSE 入口与业务服务层已接入流式生成，HTTP 部署入口、部
 - 部署验证：15 个测试模拟登录查询与数据库、真实复制隔离文件；MockMvc 验证 POST 成功及参数 / 登录 / 归属等错误响应，再 GET 返回 URL 验证 HTML / CSS / JS。未启动服务或调用模型，未加载 AOP。文件复制与数据库更新不是原子事务，标识查重不保证多实例并发唯一性。
 - Controller 校验 `appId` 为正数、`prompt` 非空白，标注 `@AuthCheck`；Service 校验应用存在、当前用户归属和生成类型。未登录在进入方法体前被切面拦截。
 - 正常响应为 `text/event-stream`，不包 `Result`；流开始前的异常由全局处理器显式返回 `application/json`（P-29）。当前 HTTP 错误状态均为 400，通过业务 `code` 区分。
-- 本次实测覆盖未登录、缺参数、参数类型错误；未调用真实模型验证 HTTP 成功流。ChatMemory 与历史记录仍属于后续开发。
-
-完成后的目标主线：**登录 → 创建应用（保存 initPrompt）→ 调 AI 生成（写 chat_history）→ 解析 / 保存代码 → 部署访问**。
+- 历史持久化在 `AppServiceImpl` 包装流，不修改门面的文件解析 / 保存契约。每次订阅独立缓冲；先提交用户消息，再调用模型；结束时保存完整回复，异常 / 取消保留部分文本和错误说明，失败不回滚用户消息。JDBC 回调使用 `boundedElastic`；原始第三方异常只进日志，历史存异常类型与通用提示。
+- 历史数据库不可用、进程崩溃或应用已删除时无法保证补写失败记录；会记录保存失败日志并保留原始流错误。当前 SSE 没有新增 `error` 事件，前端需关闭错误连接后重新查询历史。门面文件落盘异常仍仅记日志；AI 回复成功与文件落盘成功不是同一个状态。
+- 验证：历史新增 34 例与既有 51 例回归合计 85 例通过，MockMvc 加真实权限切面，数据库 / 模型模拟；未执行升级脚本、真实 MySQL 事务 / 并发行锁实测或真实模型 HTTP 成功流。ChatMemory 与前端的初始化判断不在本次后端实现范围内。
 
 ## 六、支撑能力速查
 
@@ -338,6 +362,7 @@ HTTP SSE 入口与业务服务层已接入流式生成，HTTP 部署入口、部
 | 代码生成 | `MyBatisFlexGenerator#main` | 输出到 `genresult` 包，不覆盖业务代码 |
 | 健康检查 | `GET /api/health/check` | 返回纯文本 `ok` |
 | 封面上传 | `POST /api/file/upload` → `PUT /api/app/update` | 上传 `data` 赋给 `cover`；图片 URL 公开可读，更新仅限本人 |
+| 对话历史 | `/chatHistory/app/list/page/vo`、`/chatHistory/admin/list/page/vo` | 创建者 / 管理员恢复展示；管理员跨应用监管；应用删除关联清理 |
 
 ## 七、讲解时值得指出的现存问题
 
@@ -348,6 +373,6 @@ HTTP SSE 入口与业务服务层已接入流式生成，HTTP 部署入口、部
 | 登录失败不区分原因 | `userLogin` | 账号不存在与密码错误都返回 `11002`，`PASSWORD_ERROR(11003)` 未使用（对防账号枚举反而有利） |
 | 注销未登录码不一致 | `userLogout` | 返回 `10003`，与其他接口的未登录 `40100` 不同 |
 | Session 中存完整实体 | `userLogin` | 含密码密文，仅在服务端；若改分布式 Session 需注意序列化与体积 |
-| `/chatHistory` 无鉴权 | 生成的 Controller | 任何人可读写，接入主线前需加 `@AuthCheck` 并按 `userId` 校验归属（`/app` 已处理，见 4.7） |
+| 历史尚未成为模型上下文 | `AiCodeGeneratorServiceFactory` | 历史已用于展示 / 监管，但未接入应用级 ChatMemory，模型仍只收到本次提示词 |
 | `HealthController#check` 为 `private` | `HealthController` | 能用但不规范，且不会被日志切面拦截（P-13） |
 | 提示词与结构化输出格式冲突 | `prompt/codegen-*-system-prompt.txt` | 系统提示词要求 Markdown 代码块，结构化输出要求 JSON；`json_object` 模式已兜住格式，仍建议改提示词输出格式（P-25） |

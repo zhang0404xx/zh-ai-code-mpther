@@ -16,15 +16,20 @@ import com.zh.zhaicodempther.model.dto.app.AppQueryRequest;
 import com.zh.zhaicodempther.model.entity.App;
 import com.zh.zhaicodempther.mapper.AppMapper;
 import com.zh.zhaicodempther.model.entity.User;
+import com.zh.zhaicodempther.model.enums.ChatHistoryMessageTypeEnum;
 import com.zh.zhaicodempther.model.enums.CodeGenTypeEnum;
 import com.zh.zhaicodempther.model.vo.AppVo;
 import com.zh.zhaicodempther.model.vo.UserVo;
 import com.zh.zhaicodempther.service.AppService;
+import com.zh.zhaicodempther.service.ChatHistoryService;
 import com.zh.zhaicodempther.service.UserService;
 import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.FileSystemUtils;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -34,6 +39,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -41,6 +47,7 @@ import java.util.stream.Collectors;
  *
  * @author zh
  */
+@Slf4j
 @Service
 public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppService{
 
@@ -49,6 +56,9 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
 
     @Resource
     private AiCodeGeneratorFacade aiCodeGeneratorFacade;
+
+    @Resource
+    private ChatHistoryService chatHistoryService;
 
     /**
      * 创建应用
@@ -75,6 +85,19 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
             throw new BizException(ErrorCode.INTERNAL_SERVER_ERROR, "创建应用失败");
         }
         return app.getId();
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean deleteApp(Long appId) {
+        ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.BAD_REQUEST, "应用 id 不合法");
+        // 消息写入也持有同一应用行锁，删除后禁止异步回复重新写入历史。
+        App app = this.getOne(QueryWrapper.create().eq(App::getId, appId).forUpdate());
+        ThrowUtils.throwIf(app == null, ErrorCode.DATA_NOT_FOUND, "应用不存在");
+        ThrowUtils.throwIf(!this.removeById(appId), ErrorCode.INTERNAL_SERVER_ERROR, "删除应用失败");
+        ThrowUtils.throwIf(!chatHistoryService.removeByAppId(appId),
+                ErrorCode.INTERNAL_SERVER_ERROR, "删除应用对话历史失败");
+        return true;
     }
 
     /**
@@ -158,8 +181,56 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
         CodeGenTypeEnum codeGenType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
         ThrowUtils.throwIf(codeGenType == null, ErrorCode.BAD_REQUEST, "应用的代码生成类型不合法");
 
-        // 5.调用门面的流式生成接口
-        return aiCodeGeneratorFacade.generateAndSaveCodeStream(prompt, codeGenType, appId);
+        ThrowUtils.throwIf(codeGenType != CodeGenTypeEnum.HTML && codeGenType != CodeGenTypeEnum.MULTI_FILE,
+                ErrorCode.BAD_REQUEST, "不支持的生成类型：" + codeGenType.getValue());
+
+        // 5.订阅时先提交用户消息；每次订阅独立拼接，AI 失败不能回滚已保存的用户消息。
+        return Flux.defer(() -> {
+            chatHistoryService.addChatMessage(appId, prompt, ChatHistoryMessageTypeEnum.USER, loginUser.getId());
+            StringBuffer response = new StringBuffer();
+            AtomicBoolean terminal = new AtomicBoolean();
+            return Flux.defer(() -> aiCodeGeneratorFacade.generateAndSaveCodeStream(prompt, codeGenType, appId))
+                    // JDBC 是阻塞调用，完成 / 错误回调移到 boundedElastic，不能占用模型网络线程。
+                    .publishOn(Schedulers.boundedElastic())
+                    .doOnNext(response::append)
+                    .doOnComplete(() -> {
+                        ThrowUtils.throwIf(StrUtil.isBlank(response), ErrorCode.BUSINESS_ERROR, "AI 返回内容为空");
+                        chatHistoryService.addChatMessage(appId, response.toString(),
+                                ChatHistoryMessageTypeEnum.AI, loginUser.getId());
+                        terminal.set(true);
+                    })
+                    .doOnError(error -> {
+                        if (terminal.compareAndSet(false, true)) {
+                            saveFailedChat(appId, loginUser.getId(), response.toString(), error);
+                        }
+                    })
+                    .doOnCancel(() -> {
+                        if (terminal.compareAndSet(false, true)) {
+                            saveFailedChat(appId, loginUser.getId(), response.toString(), null);
+                        }
+                    });
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /** 失败历史保留已收到的片段；原始第三方错误只进日志，避免泄露请求或凭据。 */
+    private void saveFailedChat(Long appId, Long userId, String partialResponse, Throwable error) {
+        String reason = error == null ? "客户端断开连接或取消请求"
+                : error instanceof BizException ? error.getMessage()
+                : "模型调用异常（" + error.getClass().getSimpleName() + "），请稍后重试";
+        String message = (StrUtil.isBlank(partialResponse) ? "" : partialResponse + "\n\n")
+                + "【AI 回复失败或中断：" + reason + "】";
+        if (error != null) {
+            log.error("应用 {} 对话生成失败", appId, error);
+        }
+        try {
+            chatHistoryService.addChatMessage(appId, message, ChatHistoryMessageTypeEnum.AI_ERROR, userId);
+        } catch (Exception saveError) {
+            // 数据库不可用或应用已删除时无法写入；保留原始流异常，不以记录失败覆盖它。
+            log.error("应用 {} 失败对话历史保存失败", appId, saveError);
+            if (error != null && saveError != error) {
+                error.addSuppressed(saveError);
+            }
+        }
     }
 
     @Override
