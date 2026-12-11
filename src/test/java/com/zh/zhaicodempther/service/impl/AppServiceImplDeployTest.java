@@ -307,7 +307,10 @@ class AppServiceImplDeployTest {
         ReflectionTestUtils.setField(controller, "appService", service);
         ReflectionTestUtils.setField(controller, "userService", userService);
         // standaloneSetup 不加载 AOP；这里验证方法体登录检查及服务层归属校验
-        return MockMvcBuilders.standaloneSetup(controller, new StaticResourceController())
+        // 预览接口会校验应用存在性（pitfalls P-38），依赖同样需要手动注入，否则 getById 空指针
+        StaticResourceController staticController = new StaticResourceController();
+        ReflectionTestUtils.setField(staticController, "appService", service);
+        return MockMvcBuilders.standaloneSetup(controller, staticController)
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }
 

@@ -62,7 +62,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
 
     /**
      * 创建应用
-     * @param appAddRequest 创建请求，initPrompt 必填
+     * @param appAddRequest 创建请求，initPrompt 必填，codeGenType 选填（不传默认多文件）
      * @param loginUser 当前登录用户，作为应用创建者
      * @return 新应用的ID
      */
@@ -71,11 +71,16 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
         // 1.校验参数
         String initPrompt = appAddRequest.getInitPrompt();
         ThrowUtils.throwIf(StrUtil.isBlank(initPrompt), ErrorCode.BAD_REQUEST, "初始化 prompt 不能为空");
-        // 2.构造应用：名称暂取 prompt 前若干字，代码生成类型暂固定为多文件模式
+        // 生成类型创建后固定（实例缓存与记忆都按应用区分），在入口校验；不传保持原先的多文件默认
+        String codeGenTypeValue = appAddRequest.getCodeGenType();
+        CodeGenTypeEnum codeGenType = StrUtil.isBlank(codeGenTypeValue)
+                ? CodeGenTypeEnum.MULTI_FILE : CodeGenTypeEnum.getEnumByValue(codeGenTypeValue);
+        ThrowUtils.throwIf(codeGenType == null, ErrorCode.BAD_REQUEST, "代码生成类型不合法");
+        // 2.构造应用：名称暂取 prompt 前若干字
         App app = App.builder()
                 .appName(StrUtil.sub(initPrompt.trim(), 0, AppConstant.DEFAULT_APP_NAME_LENGTH))
                 .initPrompt(initPrompt)
-                .codeGenType(CodeGenTypeEnum.MULTI_FILE.getValue())
+                .codeGenType(codeGenType.getValue())
                 .priority(AppConstant.DEFAULT_APP_PRIORITY)
                 .userId(loginUser.getId())
                 .build();
@@ -177,12 +182,11 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
         // 3.仅应用创建者可以对话生成代码
         ThrowUtils.throwIf(!loginUser.getId().equals(app.getUserId()), ErrorCode.FORBIDDEN, "只能操作自己的应用");
 
-        // 4.将应用保存的生成类型转换为枚举
+        // 4.将应用保存的生成类型转换为枚举；不合法的 value 在这里就会被拦下。
+        // 不再维护「支持哪些类型」的白名单：支持性由枚举的 OutputMode + 门面里对枚举穷尽的 switch 在编译期保证，
+        // 新增类型只改枚举与提示词，不需要回到这里补条件（旧白名单会让 Vue 请求在进 AI 链路前就被 400 拒掉）
         CodeGenTypeEnum codeGenType = CodeGenTypeEnum.getEnumByValue(app.getCodeGenType());
         ThrowUtils.throwIf(codeGenType == null, ErrorCode.BAD_REQUEST, "应用的代码生成类型不合法");
-
-        ThrowUtils.throwIf(codeGenType != CodeGenTypeEnum.HTML && codeGenType != CodeGenTypeEnum.MULTI_FILE,
-                ErrorCode.BAD_REQUEST, "不支持的生成类型：" + codeGenType.getValue());
 
         // 5.订阅时先提交用户消息；每次订阅独立拼接，AI 失败不能回滚已保存的用户消息。
         return Flux.defer(() -> {
@@ -271,7 +275,11 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
         ThrowUtils.throwIf(!Files.isDirectory(sourceDir) || !Files.isRegularFile(sourceDir.resolve("index.html")),
                 ErrorCode.OPERATION_NOT_ALLOWED, "应用代码尚未生成或缺少 index.html，请先生成代码");
 
-        //  7.复制文件到指定目录
+        //  7.工具模式（如 Vue 工程）产出的是需要构建的源码，静态复制会得到白页，本入口暂不支持
+        ThrowUtils.throwIf(codeGenType.getMode() == CodeGenTypeEnum.OutputMode.TOOL,
+                ErrorCode.OPERATION_NOT_ALLOWED, "该生成类型的产物需要构建后才能访问，暂未支持直接部署");
+
+        //  8.复制文件到指定目录
         Path deployDir = Paths.get(AppConstant.CODE_DEPLOY_ROOT_DIR, deployKey);
         try {
             // 复制目录内容（含子目录），重复部署覆盖同名文件，不增加一层原目录名
@@ -280,7 +288,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
             throw new BizException(ErrorCode.INTERNAL_SERVER_ERROR, "复制应用代码失败", e);
         }
 
-        //  8.更新数据库
+        //  9.更新数据库
         App updateApp = App.builder()
                 .id(appId)
                 .deployKey(deployKey)
@@ -288,7 +296,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App>  implements AppS
                 .build();
         ThrowUtils.throwIf(!this.updateById(updateApp), ErrorCode.INTERNAL_SERVER_ERROR, "更新应用部署信息失败");
 
-        //  9.返回可访问的 URL 地址
+        //  10.返回可访问的 URL 地址
         return AppConstant.CODE_DEPLOY_HOST + "/" + deployKey + "/";
     }
 }

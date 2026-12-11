@@ -8,6 +8,7 @@ import com.zh.zhaicodempther.annotation.AuthCheck;
 import com.zh.zhaicodempther.common.PageResult;
 import com.zh.zhaicodempther.common.Result;
 import com.zh.zhaicodempther.constant.AppConstant;
+import com.zh.zhaicodempther.exception.BizException;
 import com.zh.zhaicodempther.exception.ErrorCode;
 import com.zh.zhaicodempther.exception.ThrowUtils;
 import com.zh.zhaicodempther.model.dto.app.AppAddRequest;
@@ -53,7 +54,9 @@ public class AppController {
     /**
      * 对话生成应用代码（SSE 流式返回模型输出，仅应用创建者可调用）
      * <p>
-     * 每个片段封装为 {@code {"d":"片段"}}，保留片段中的空格与换行；流结束时发送 {@code event:done}
+     * 每个片段封装为 {@code {"d":"片段"}}，保留片段中的空格与换行；流结束时发送 {@code event:done}。
+     * 流开始后的异常不能改写成 JSON Result（响应已锁定 text/event-stream），改为发送 {@code event:error}，
+     * data 为 {@code {"message":"失败原因"}}，之后流结束
      *
      * @param appId   应用 ID
      * @param prompt  用户提示词
@@ -76,7 +79,20 @@ public class AppController {
                 .concatWith(Mono.just(ServerSentEvent.<String>builder()
                         .event("done")
                         .data("")
+                        .build()))
+                // 流开始后响应已锁定 text/event-stream，异常无法再写成 JSON Result；
+                // 统一转成流内 error 事件，前端据此提示，避免连接被静默切断
+                .onErrorResume(error -> Flux.just(ServerSentEvent.<String>builder()
+                        .event("error")
+                        .data(JSONUtil.toJsonStr(Map.of("message", streamErrorMessage(error))))
                         .build()));
+    }
+
+    /**
+     * 流内错误文案：业务异常直接透出原因，第三方异常只给通用提示，避免泄露请求或凭据
+     */
+    private String streamErrorMessage(Throwable error) {
+        return error instanceof BizException ? error.getMessage() : "生成中断，请稍后重试";
     }
 
     /**

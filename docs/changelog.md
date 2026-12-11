@@ -3,9 +3,214 @@
 > 记录本项目的所有变更（遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，日期格式 `YYYY-MM-DD`）。
 > **维护约定**：任何依赖、配置、类结构、接口的增删改，都在本文件对应日期下新增条目，并同步更新 [file-class-reference.md](file-class-reference.md)；若涉及问题排查，另记入 [pitfalls.md](pitfalls.md)；若有功能 / 链路新增，同步更新 [project-guide.md](project-guide.md)（无新增则不改）。
 >
-> 最后更新：2026-12-01
+> 最后更新：2026-12-11
 
 ## [未发布]
+
+### 变更（Changed，2026-12-11，SSE 流内错误通道与代码块解析容错）
+
+- `controller/AppController.java`：`chatToGenCode` 在 `concatWith(done)` 之后新增 `onErrorResume`，把流开始后的异常转为 `event:error`、`data:{"message":"原因"}`；`BizException` 直接透出原因，其他异常统一为「生成中断，请稍后重试」并丢弃原消息，避免把第三方细节（如请求参数、凭据）透给前端。`done` 与 `error` 互斥，出错后不再追加 `done`。
+- `exception/GlobalExceptionHandler.java`：兜底 `handleException(Exception, HttpServletResponse)` 新增 SSE 守卫——响应已提交或 Content-Type 为 `text/event-stream` 时记 `error` 日志后返回 `null`（未提交时把状态码置 500），不再尝试写 JSON `Result`，消除 `HttpMessageNotWritableException: No converter for [...] with preset Content-Type 'text/event-stream'` 与 `Failure in @ExceptionHandler` 刷屏。其余分支保持 `.contentType(application/json)`（P-29）。返回 `null` 的安全性已用 `javap` 核对 Spring Framework 7.0.10 `HttpEntityMethodProcessor#handleReturnValue`：`setRequestHandled(true)` 后 `if (returnValue == null) return;`。
+- `core/parser/CodeParser.java`：正则拆成 `closedBlock` / `unclosedBlock` 两套，容忍 ```` ``` html ```` 前的空格、围栏后的附加属性（如 ```` ```html title="index.html" ````）、CRLF 换行；结束围栏缺失（`max-tokens` 截断）时取剩余全文兜底。`extractCode` 改为三参 `(content, closedPattern, unclosedPattern)`，新增 `describeCodeBlocks` 输出 `长度=N，html=完整/未闭合(疑似截断)/缺失` 等诊断信息，仅用于日志。
+- `core/handler/HtmlCodeHandler.java` / `MultiFileCodeHandler.java`：改用三参 `extractCode`；`MultiFileCodeHandler` 补 Lombok `@Slf4j`，html 块缺失时 `warn` 打印 `describeCodeBlocks`，用于区分「增量只回局部片段」与「输出被截断」。错误文案改为可操作提示：「本轮回复中没有完整的 html 代码块，已有文件未被覆盖；请重试或要求返回完整的 html + css + js 代码块」。
+- 未改动：门面 `saveGeneratedCode` 的 `codeContent.contains("```")` 判定仍属假阳性门槛（P0 未授权）、`MultiFileCodeHandler.saveFiles` 仍会在有 html 时把缺失的 css / js 写成空文件（P0 S2）、提示词未加固；没有新增端点、配置项或 Maven 依赖。
+- 测试：新增 `core/parser/CodeParserTest` 8 例、`controller/AppControllerStreamErrorTest` 3 例、`exception/GlobalExceptionHandlerTest` 3 例；与门面流式 / 保存用例合计 33 例通过。未启动服务、未调用真实模型、未提交。
+
+### 验证（Verified，2026-12-11，流内错误与解析容错）
+
+- `$env:JAVA_HOME='D:\Java\jdk21'; .\mvnw.cmd -B -o test "-Dtest=CodeParserTest,AppControllerStreamErrorTest,GlobalExceptionHandlerTest,AiCodeGeneratorFacadeStreamTest,AiCodeGeneratorFacadeSaveTest"` → `Tests run: 33, Failures: 0, Errors: 0`，`BUILD SUCCESS`（解析 8 + 流内错误 3 + 全局异常 3 + 门面流式 12 + 门面保存 7），耗时约 11.5 秒。
+- 覆盖点：BizException 只产生 1 个 `event:error` 且不再追加 `done`；非业务异常文案为「生成中断」且断言不透出 `secret-token` 一类细节；正常流仍为 `data:{"d":"片段"}` + `event:done`；committed 与未提交两种 SSE 响应均不再返回 JSON 体（后者状态置 500）；普通响应仍返回 `application/json` 的 `Result`；` ``` html title=...`、CRLF、未闭合围栏三种变体均可解析，且诊断串能区分 `html=缺失` 与 `html=未闭合(疑似截断)`。
+- 首次运行有 3 例 `UnnecessaryStubbingException`（`AppControllerStreamErrorTest` 多存根了 `loginUser.getId()`，而控制器只把登录用户透传给 `AppService`、不读字段），删除该存根后复跑全绿。
+- 未启动服务、未真实调用模型；浏览器 / 前端 `EventSource` 对 `event:error` 的展示与重连行为未实测。
+
+### 变更（Changed，2026-12-11，80 条记忆与 Vue 批量写入）
+
+- `zh.chat-memory.max-messages` 显式配置与工厂默认值统一由 20 改为 80，保留需求与工具写入进度；按消息条数而非 token 限制，扩大窗口可能增加输入成本。工具轮次上限保持 30。
+- `CodeFileWriteTool` 新增 `writeCodeFiles(@ToolMemoryId Object, List<CodeFile>)`，schema 只暴露 `files` 数组，每项含 `filePath` / `content`；每批严格 3～5 个文件，复用单文件路径隔离与 UTF-8 整体覆盖，规范化重复路径拒绝再次覆盖。逐文件返回结果，部分失败不回滚成功项；不足 3 个的尾批或失败项用保留的 `writeCodeFile`。
+- Vue 提示词要求先列最小完整清单、按依赖批量写入、更新成功 / 失败 / 剩余状态；全部成功后一句完成提示并立即停止，禁止为了复核或美化重写成功文件。连续两次失败无法纠正则报告未完成；声明没有读取、终端、构建或删除工具。防幻觉提示同步两个工具名。
+- 未新增 npm 构建 / 部署、持久化进度或流内错误事件；清单与停止规则属于提示词约束，不是后端完整性校验。
+
+### 验证（Verified，2026-12-11，Vue 源码生成正常完成）
+
+- JDK 21 离线回归：`mvnw -B -o test -Dtest=CodeFileWriteToolTest,AiCodeGeneratorServiceFactoryTest,AiCodeGeneratorFacadeStreamTest,AppServiceImplChatHistoryTest`，47 例（13 + 4 + 12 + 18），失败 / 错误 / 跳过均 0，`BUILD SUCCESS`。批量新增 7 例覆盖 schema、3～5 批量、非法大小 / 记忆 ID、路径隔离、规范化重复、空参数与 I/O 部分失败。
+- 仅一次真实模型生成：应用 `488958776024584192`，个人技术博客，SSE 请求耗时 61.856 秒；4 次 `writeCodeFiles`，每次位于不同模型工具响应，计 4 轮，批次为 4 + 4 + 3 + 4，共 15 个文件全部成功，无重复覆盖或失败重试；最终说明不消耗工具轮，SSE 正常发送 `event:done`。
+- 相比前次落盘 15 文件却耗尽 30 轮并中断，本次在 4 轮内正常完成；这是单次样本，不保证所有需求都能用相同轮次完成，也未统计 token / 费用。未执行 npm 安装、构建或页面运行验证。
+- 证据保留：`tmp/verify-batch-18124.log`、`tmp/verify-batch-sse.txt`、`tmp/code_output/vue_project_488958776024584192/`。测试完成后验证服务及 Maven / cmd 父进程全部关闭，18124 已释放，未停止用户原有实例。
+- 文档同步：四份文档更新 80 条窗口、批量契约与实测边界；P-42 回填优化结果，P-41 / P-43 / P-44 的构建、成本闸门与后端完整性校验缺口仍保留。
+
+### 变更（Changed，2026-12-11，创建应用可选生成类型与 Vue 生成加固）
+
+- `AppAddRequest` 新增选填 `codeGenType`（`html` / `multi_file` / `vue_project`）；`AppServiceImpl#createApp` 用枚举校验并保存，不传或空白默认 `multi_file`，非法值返回 `40000`。既有应用类型不变，无数据库结构变更。
+- `AiCodeGeneratorServiceFactory.MAX_TOOL_CALLING_ROUND_TRIPS` 从 5 调到 30；轮次包含重写与重试，不等同于文件数量。
+- Vue 提示词的 `vite.config.js` 示例补 `import { fileURLToPath, URL } from 'node:url'`。未新增 npm 构建、预览或部署能力。
+
+### 验证（Verified，2026-12-11，真实 Vue 请求未完整通过）
+
+- JDK 21 启动验证实例成功（8124；8123 已由用户原有 IDEA 实例占用，未停止该实例）。Redis `PING` 返回 `PONG`，真实注册、登录和 `vue_project` 创建成功；非法类型 `react` 返回 `40000`。
+- 仅发起一次 Vue SSE 生成，应用 `488952515824455680`，约 108 秒，落盘 15 个文件（含三页 `.vue`、路由、入口及配置）；生成的 `vite.config.js` 包含 `node:url` import。
+- **未通过完整端到端验证**：日志报 `exceeded 30 tool calling round trips (maxToolCallingRoundTrips)`，SSE 未发 `done`，curl 返回 18；流开始后全局 JSON 错误响应还触发 `HttpMessageNotWritableException`。未继续增加上限、未追加模型调用、未运行 npm 构建。日志与响应保留于 `tmp/verify-8124.log`、`tmp/verify-sse.txt`。
+- `mvnw -B -o test -Dtest=AppServiceImplChatHistoryTest,AiCodeGeneratorServiceFactoryTest`：22 例，失败 / 错误均 0，`BUILD SUCCESS`；新增 3 例覆盖默认类型、全部合法枚举、非法类型 / 空 prompt 不保存。
+- 验证服务与 Maven / cmd 父进程已关闭，8124 已释放；8123 原有进程保持不变。
+- 文档同步：类与接口清单更新创建契约和轮次；踩坑记录新增 P-45、回填 P-42 与修正 P-44；项目讲解同步创建入口和真实验证边界。
+
+### 记录（Noted，2026-12-08，登记 Vue 工具模式的四项未解决问题）
+
+- 未改代码，仅在 [pitfalls.md](pitfalls.md) 登记四条标注**未解决**的事项，供后续任务直接取用：
+  - **P-41** Vue 工程只能落盘、缺 npm 构建能力，`deployApp` 对 `OutputMode.TOOL` 返回 `10003` 是有意拒绝而非实现；候选方案（`CodeBuilderExecutor` + `ProcessBuilder`）与 RCE 安全前提已写明。
+  - **P-42** Vue 工具模式端到端从未真实跑通（本轮只有编译 + Mock 单测）：`deepseek-reasoner` 是否支持 function calling、思维链抢占 `max-tokens: 16384`、`return-thinking` 与 `Flux<String>` 只透传 `content`、轮次上限 5 是否够用，四点均无实测证据。
+  - **P-43** 工具模式 token 成本无闸门：澄清 `maxToolCallingRoundTrips` 与 `max-tokens` 都不是会话/账户预算；记录四项放大路径（源码进对话记忆每轮重发、`MessageWindowChatMemory$Builder` 在 1.23.0 **无 `evictionPolicy`**（`javap` 核对）、`sendExceptionMessageToLlm` 每次重试加一轮、思维链按输出计费）与四项候选方案，均未实施。
+  - **P-44** `verifyToolOutput` 只识别「零文件」，识别不了部分写入与轮次截断；`afterToolExecution` 无结构化计数且代理跨请求复用，故需按 `memoryId` 记录写入清单才能比对。
+- 索引表新增四行并统一加 `【未解决】` 前缀，文件头写明约定：落地后去前缀并补「解决 / 验证」两段。
+- [project-guide.md](project-guide.md) 第七节现存问题清单同步引用 P-41 ~ P-44；`file-class-reference.md` 未改（无类 / 配置 / 端点变化）。
+
+### 变更（Changed，2026-12-08，Vue 工程接入工具模式，落盘失败不再静默）
+
+- `model/enums/CodeGenTypeEnum.java`：新增内嵌枚举 `OutputMode { PARSER, TOOL }` 与字段 `mode`（`HTML` / `MULTI_FILE` = `PARSER`，`VUE_PROJECT` = `TOOL`）。「该类型是否支持、产物怎么落盘」由枚举推导，不再由调用方维护白名单。
+- `ai/AiCodeGeneratorService.java`：新增 `generateVueProjectCodeStream(@MemoryId String, @V("appDir") String, @UserMessage String)`，提示词取 `prompt/codegen-vue-project-system-prompt.txt`。`appDir` 是本应用产物目录的绝对路径，用于填充提示词里的 `{{appDir}}`——模型无法得知 `appId`，不注入只能猜路径，工具必拒写并白耗一轮工具往返。
+- `ai/AiCodeGeneratorServiceFactory.java`：Caffeine 缓存 key 由 `appId` 改为复合 key（默认模型 `appId`、推理模型 `reasoning:appId`），新增 `getReasoningAiCodeGeneratorService(Long)` 与私有 `createAiCodeGeneratorService(boolean reasoning)` / `resolveStreamingChatModel(boolean)`；推理模型改用 `@Autowired(required = false)` + `@Qualifier("reasoningStreamingChatModel")` 注入（两个 `StreamingChatModel` Bean 共存，不能按类型注入），`zh.reasoning-chat-model.enabled=false` 时字段为 null，记 `warn` 后退回默认流式模型。3.15.3 的推理 Bean 自本次起真正进入调用链。
+- `core/AiCodeGeneratorFacade.java`：两个入口的 `switch` 改为对枚举穷尽（去掉 `default`，新增类型未处理即编译失败），`VUE_PROJECT` 同步入口显式报「仅支持流式生成」，流式入口取推理专用代理并注入 `appDir`。**关键修正**：落盘从 `doOnComplete`（异常被 `catch` 只记日志 → 回复完整、HTTP 200、磁盘无产物的静默半成功）改为 `concatWith(Mono.fromRunnable(...))`，落盘异常转为下游 `onError`；同时两级豁免避免把正常对话误报为失败——`PARSER` 回复不含代码块围栏即按对话处理跳过落盘，`TOOL` 由新增的 `verifyToolOutput` 只在应用目录 0 文件时抛「AI 未通过工具写入任何文件」。另新增私有 `appOutputDir` / `countWrittenFiles`（`Files.walk` 统计，目录缺失或 IO 异常算 0）。
+- `service/impl/AppServiceImpl.java`：`chatToGenCode` 删除 `codeGenType` 白名单（原硬编码 `HTML / MULTI_FILE`，只保留 `== null` 校验），支持性改由枚举 + 门面穷尽 switch 在编译期保证；`deployApp` 新增第 7 步守卫，`OutputMode.TOOL` 的产物未经构建静态复制只会得到白页，返回 `10003`「该生成类型的产物需要构建后才能访问，暂未支持直接部署」。
+- `src/main/resources/prompt/codegen-vue-project-system-prompt.txt`：「严格输出约束」重写为声明唯一工具 `writeCodeFile`（`filePath` 必须以 `{{appDir}}` 为前缀的绝对路径、`content` 为完整覆盖内容、禁止调用未注册的 readFile / writeFile / createDir、不得回贴工具返回的相对路径），删除「特别注意」中描述不存在的文件读取 / 修改 / 删除工具的段落。
+- `ai/tools/CodeFileWriteTool.java`：`resolveTarget` 对相对路径改为重定位——`appDirs(appId)` 扫 `code_output` 下目录名以 `_{appId}` 结尾的目录，恰好 1 个则以它为基准，否则退回根目录；拒绝消息追加 `appDirHint(appId)` 列出可用目录名（无目录时说明目录随首次写入自动创建）。
+- 测试：`AiCodeGeneratorFacadeStreamTest` 9 → 12 例（Vue 零写入必须报 `onError`、Vue 已有产物时透传并跳过解析器且注入的 `appDir` 为绝对路径 + 目录名 `vue_project_{appId}`、Vue 同步入口拒绝）；`AiCodeGeneratorServiceFactoryTest` 3 → 4 例（推理代理独立 key 命中、与标准代理非同一实例、`null` appId 两入口）；`CodeFileWriteToolTest` 5 → 6 例（相对路径重定位）；`AppServiceImplChatHistoryTest` 原「vue_project 被白名单拒绝」断言改用 `unknown_type`，新增 `vueProject_noLongerBlockedBeforeReachingFacade`。
+- 顺带修复既有测试缺陷：`AppServiceImplDeployTest#createMvc()` 只给 `AppController` 注入依赖，`new StaticResourceController()` 的 `appService` 为 null，P-38 新增的 `isAppAvailable` 触发 NPE 使部署后 GET 返回 400；补 `ReflectionTestUtils.setField(staticController, "appService", service)`。该缺陷本次改动前已存在。
+- 验证：`$env:JAVA_HOME='D:\Java\jdk21'; .\mvnw.cmd -q -o compile` 通过；`mvnw -o test -Dtest=CodeFileWriteToolTest,AiCodeGeneratorServiceFactoryTest,AiCodeGeneratorFacadeStreamTest,AiCodeGeneratorFacadeSaveTest,AppServiceImplDeployTest,AppServiceImplChatHistoryTest,StaticResourceControllerTest` → `Tests run: 64, Failures: 0, Errors: 0`，`BUILD SUCCESS`。未启动服务、未真实调用模型、8123 空闲、无残留测试目录。**Vue 端到端仍未实测**：`deepseek-reasoner` 是否支持 function calling、思维链与 `max-tokens` 抢占（P-33）、缺少 npm 构建环节，均需真实环境验证。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 技术栈行、目录结构与测试清单、3.15.3 现状、3.19 接口方法表 / 实例缓存 / 工具调用与防幻觉、3.22 门面异常与流式机制；[pitfalls.md](pitfalls.md) 新增 P-40 并更新 P-39 遗留边界；[project-guide.md](project-guide.md) 一句话说明、能力表、5.1 流程与方法表、5.2 落盘与部署现状、第七节问题清单。
+
+### 变更（Changed，2026-12-08，工具调用增加防幻觉兜底）
+
+- `ai/AiCodeGeneratorServiceFactory.java`：`createAiCodeGeneratorService()` 的 `AiServices.builder(...)` 在 `.tools(codeFileWriteTool)` 之后新增四项幻觉兜底——`.hallucinatedToolNameStrategy(request -> ToolExecutionResultMessage.from(request, HALLUCINATED_TOOL_HINT))`（模型编出未注册的工具名时，把纠正指令当工具结果回传而不是中断整次生成，并记 `warn`）、`.toolArgumentsErrorHandler(ToolArgumentsErrorHandler.sendExceptionMessageToLlm())`（参数不是合法 JSON / 缺字段 / 类型不符时让模型重试）、`.maxToolCallingRoundTrips(5)`（新增常量 `MAX_TOOL_CALLING_ROUND_TRIPS`，防止反复调用不收尾）、`.beforeToolExecution` / `.afterToolExecution` 日志（工具名、返回值、`hasFailed`、耗时），用于核对「模型声称已写文件」是否真有落盘调用。新增常量 `HALLUCINATED_TOOL_HINT` 写明只提供了 `writeCodeFile`，且要求「无法写入时不得谎称已写入，直接按格式输出代码」。
+- 1.23.0 核对（`javap`）：`AiServices` 有 `hallucinatedToolNameStrategy(Function<ToolExecutionRequest, ToolExecutionResultMessage>)`、`toolArgumentsErrorHandler` / `toolExecutionErrorHandler`、`maxToolCallingRoundTrips(int)`、`beforeToolExecution` / `afterToolExecution`；`HallucinatedToolNameStrategy` 枚举只有 `THROW_EXCEPTION` 一个内置值（即框架内置行为是抛异常中断本次调用），因此改用自定义 `Function` 做非中断式纠正。`ToolExecutionResultMessage.from(ToolExecutionRequest, String)` 用于把结果与请求 id 对齐。
+- 未改动：`CodeFileWriteTool` 本体、提示词、解析器 / 保存器、HTTP / SSE 端点、配置项与依赖。工具名幻觉与非法参数属于框架层兜底，工具内部已有的「写入失败：」返回与目录边界校验保持原样。
+- 遗留：模型「声称已写入但实际没调用工具」这一类幻觉无法靠框架策略拦截（没有工具调用就不会触发上述回调），只能靠 `afterToolExecution` 日志留痕事后核对，或在提示词 / 门面后置校验中处理；提示词仍未声明该工具。
+- 验证：`$env:JAVA_HOME='D:\Java\jdk21'; mvnw -q -o compile` 通过（`COMPILE_EXIT=0`）；`mvnw -o test -Dtest=AiCodeGeneratorServiceFactoryTest,CodeFileWriteToolTest` → `Tests run: 8, Failures: 0, Errors: 0`，`BUILD SUCCESS`（工厂用例通过说明新增的构建选项在 `AiServices.build()` 校验下可正常构建代理）。未启动服务、未真实调用模型、8123 未被占用；幻觉路径未做真实模型实测。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 3.19 工具调用段新增「防幻觉兜底」说明；[pitfalls.md](pitfalls.md) 新增 P-39；无新增链路与端点，[project-guide.md](project-guide.md) 未改。
+
+### 新增（Added，2026-12-08，AI 文件写入工具）
+
+- 新增 `ai/tools/CodeFileWriteTool.java`（`@Component`，`@Slf4j`）：`@Tool(name = "writeCodeFile")` 方法三个参数——`@ToolMemoryId Object memoryId`（框架注入，不进工具 schema）、`@P` 标注的文件绝对路径、文件内容。写盘用 `Files.createDirectories` + `Files.writeString`（UTF-8，`CREATE / WRITE / TRUNCATE_EXISTING`，存在即整体覆盖）；成功返回**相对项目根目录**的路径（`\` 统一换成 `/`，如 `tmp/code_output/multi_file_123/style.css`），失败返回以「写入失败：」开头的原因文本，模型可据此改参重试。
+- appId 来源：工厂以 `String.valueOf(appId)` 作为 `@MemoryId`，`@ToolMemoryId` 把同一个值注入工具，`Long.parseLong` 失败（如默认记忆 id `default`、空值）直接拒写，因此写入天然按应用隔离，模型无法伪造 appId。
+- 边界校验：路径先 `toAbsolutePath().normalize()` 再断言 ① 位于 `AppConstant.CODE_OUTPUT_ROOT_DIR` 内 ② 首段目录名以 `_{appId}` 结尾（即 `{bizType}_{appId}`），拦截 `..` 穿越与跨应用写入；`filePath` 传相对路径时按 `code_output` 根目录补全。
+- `ai/AiCodeGeneratorServiceFactory.java`：`@Resource` 注入 `CodeFileWriteTool`，`createAiCodeGeneratorService()` 的 `AiServices.builder(...)` 新增 `.tools(codeFileWriteTool)`，同步与流式四类方法均获得该工具；工具为无状态单例，被全部 appId 的代理共用。
+- 未改动：提示词文件、解析器 / 保存器、HTTP / SSE 端点、数据库、Maven 依赖与配置项（`zh.*` 无新增）。既有落盘链路（`CodeFileSaverExecutor`）仍照常工作，工具写入是新增的第二条落盘路径。
+- 测试：新增 `ai/tools/CodeFileWriteToolTest` 5 例（真实写盘到 `tmp/code_output/multi_file_990001/`，`@AfterEach` 清理）：绝对路径写入并返回相对路径、重复写入覆盖、越出 `code_output` 拒绝、写别应用目录与 `..` 穿越拒绝、非数字 / `null` memoryId 与空路径 / 空内容拒绝。
+- 顺带修复既有测试缺陷：`AiCodeGeneratorServiceFactoryTest#setUp` 用 `ReflectionTestUtils` 设的字段名 `streamingChatModel` 与工厂实际字段 `openAiStreamingChatModel` 不一致，3 例全部报 `Could not find field`（本次改动前已存在）；改为正确字段名，并补注入 `codeFileWriteTool`（否则 `.tools(null)` 构建代理失败）。
+- 验证：`mvnw -o test -Dtest=CodeFileWriteToolTest,AiCodeGeneratorServiceFactoryTest` → `Tests run: 8, Failures: 0, Errors: 0`，`BUILD SUCCESS`（工厂用例通过说明 `AiServices` 能正确扫描 `@Tool` / `@P` / `@ToolMemoryId` 并构建代理）。未启动服务、未真实调用模型、8123 未被占用；模型实际发起工具调用的端到端行为未实测。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 目录结构 `ai/tools/`、测试清单、技术栈 AI 框架行、3.19 新增「工具调用」小节；[project-guide.md](project-guide.md) 能力表新增工具写入链路一行。无新坑，[pitfalls.md](pitfalls.md) 未改。
+
+### 新增（Added，2026-12-08，DeepSeek 深度推理流式模型配置）
+
+- 新增 `config/ReasoningStreamingChatModelConfig.java`（`@Configuration(proxyBeanMethods = false)`）：用 `OpenAiStreamingChatModel.builder()` 手动注册独立命名的 `reasoningStreamingChatModel` Bean，走 OpenAI 兼容协议直连 DeepSeek 并开启思考（`returnThinking` / `sendThinking`，可选 `reasoningEffort`），用于提升复杂需求的代码生成质量。`@ConditionalOnProperty(prefix = "zh.reasoning-chat-model", name = "enabled", havingValue = "true")`，`application.yml` 默认 `enabled: false`，不改变现有行为。
+- 配置项 `zh.reasoning-chat-model.*`（`application.yml` 给默认块，`application-local.yml` 示例 `enabled: true`）：`model-name` 默认 `deepseek-reasoner`、`temperature` 1.0、`max-tokens` 16384（为思维链预留额度，呼应 pitfalls P-33 的「保留思考需放大 max-tokens」重新评估条件）、`reasoning-effort`（留空不下发）、`return-thinking` / `send-thinking` true、`timeout-seconds` 120、`log-requests` / `log-responses` true；`base-url` / `api-key` 留空时经 `@Value` 默认值回退到 `langchain4j.open-ai.streaming-chat-model.*`，避免重复密钥。Bean 方法内 `Assert` 校验 base-url / api-key / model-name 非空、`max-tokens > 0`、`timeout-seconds > 0`。
+- 1.23.0 核对：`OpenAiStreamingChatModelBuilder` 无 `maxRetries`（流式不重试），故未设重试；改用 `timeout(Duration)`。与既有 `openAiStreamingChatModel` 并存不冲突——工厂 `@Resource` 按字段名 `openAiStreamingChatModel` 注入，`@AiService` 未在接口启用。
+- **本次只注册 Bean**，当时尚未接入 `AiCodeGeneratorServiceFactory` 的调用链；同日「Vue 工程接入工具模式」条目起，`AiCodeGeneratorServiceFactory` 的 Vue 专用代理已引用该 Bean（`enabled=false` 时自动退回默认流式模型）。无新增 HTTP / SSE 端点。
+- 验证：`$env:JAVA_HOME='D:\Java\jdk21'; mvnw -q -o compile` 通过，`ReasoningStreamingChatModelConfig.class` 产出；默认 `enabled: false` 不改变启动行为。未启动服务、未真实调用模型、8123 未被占用。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 目录结构 config 段新增该类、新增 3.15.3 小节、第四节配置项表新增 `zh.reasoning-chat-model.*` 行、技术栈 AI 框架行补注。
+
+### 变更（Changed，2026-12-05，生成网站预览增加应用存在性校验）
+
+- `controller/StaticResourceController.java`：新增 `@Autowired AppService`（类上同时新增 Lombok `@Slf4j`；此处不用项目统一的 `@Resource`，因为本类已导入 `org.springframework.core.io.Resource`，同名冲突）；`serveStaticResource` 先过私有 `isAppAvailable(deployKey)` 闸门——取目录名最后一个 `_` 之后的数字串作 `appId`，`appService.getById(appId)` 查不到（不存在或已逻辑删除）即返回 404 并记 `info`；解析不出合法 `appId`（无分隔符 / 尾部为空 / 非数字 / 溢出 / 非正数）直接 404 且不查库。方法签名、路由与原有重定向 / 默认首页 / 越界校验行为不变。
+- 背景：应用删除只逻辑删库、不清 `tmp` 目录（P-32），而预览接口原本完全不查库，目录名一旦泄露就能访问已删除应用的网页。`GET /api/static/deploy/{deployKey}/**` 本次未改（六位随机 `deployKey` 与 `appId` 不同源）。
+- 代价：一次页面加载（`index.html` / `style.css` / `script.js`）变为 3 次主键查询，未加缓存。
+- 测试：新增 `controller/StaticResourceControllerTest` 5 例（Mock `AppService` + `MockHttpServletRequest`，不依赖 `tmp` 真实文件），覆盖应用不存在返回 404、应用存在越过闸门进入 301、四类非法目录名不查库。
+- 验证：`mvnw -B test "-Dtest=StaticResourceControllerTest"` → `Tests run: 5, Failures: 0, Errors: 0`；未启动服务、未连真实 MySQL、未做浏览器端到端验证。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 3.26 与对外端点表；[pitfalls.md](pitfalls.md) 新增 P-38；[project-guide.md](project-guide.md) 预览能力行补上校验前提。
+
+### 变更（Changed，2026-12-05，AI 服务实例缓存未命中时从 MySQL 回灌对话记忆）
+
+- `ai/AiCodeGeneratorServiceFactory.java`：`@Resource` 注入 `ChatHistoryService`；`buildAiCodeGeneratorService(appId)` 先建 `MessageWindowChatMemory`（`id = String.valueOf(appId)`、`maxMessages`、共享存储），再调 `loadChatHistoryToMemory(appId, chatMemory, maxMessages)` 回灌最近历史，日志里带上回灌条数，最后构建代理。Caffeine 命中时不查库；未命中（首次访问 / 30 分钟写过期 / 10 分钟空闲过期 / 容量淘汰）时才回灌。回灌失败按原逻辑返回 0，不影响生成。
+- 修正：记忆存储改为在 `@PostConstruct initChatMemoryStore()` 中解析一次并作为字段共用。原来每次构建代理都会 `new InMemoryChatMemoryStore()`，没配 Redis 时回灌写入的存储和代理读取的存储不是同一个（见 [pitfalls.md](pitfalls.md) P-37）。
+- 循环依赖：`ChatHistoryServiceImpl` 只注入 `AppMapper`，不依赖工厂；`contextLoads` 通过。
+- 测试：新增 `ai/AiCodeGeneratorServiceFactoryTest` 3 例。门面 Save / Stream 测试已经整体 mock 掉工厂，回灌逻辑走不到，因此无需新增 mock，代码未改。
+- 验证：`mvnw -B test "-Dtest=AiCodeGeneratorServiceFactoryTest,AiCodeGeneratorFacadeSaveTest,AiCodeGeneratorFacadeStreamTest,ZhAiCodeMptherApplicationTests"` → `Tests run: 20, Failures: 0, Errors: 0`，`BUILD SUCCESS`；未启动服务，未调用真实模型。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 3.19 / 3.28 / 现状小结；[pitfalls.md](pitfalls.md) 新增 P-37；[project-guide.md](project-guide.md) 对话记忆链路补上回灌一步。
+
+### 新增（Added，2026-12-05，从 MySQL 加载对话历史到记忆窗口）
+
+- `service/ChatHistoryService.java` / `service/impl/ChatHistoryServiceImpl.java`：新增 `int loadChatHistoryToMemory(long appId, MessageWindowChatMemory chatMemory, int maxCount)`，类上新增 Lombok `@Slf4j`。流程：按 `appId` 查 `createTime DESC, id DESC` 的最近 `maxCount + 1` 条 → 丢弃最新 1 条（当前用户消息已入库）→ `Collections.reverse` 成「老 → 新」→ `chatMemory.clear()`（同时删除 `ChatMemoryStore` 里该 id 的存量消息，防重复叠加）→ 按时间正序 `add(UserMessage/AiMessage)` → 返回实际加载条数。
+- 容错：`appId <= 0`、`chatMemory == null`、`maxCount <= 0` 直接 warn 返回 0；整段查询与写入用 `try/catch (RuntimeException)` 兜底，失败只记 `warn` 并返回 0，不影响本次生成。空消息、未知类型、`AI_ERROR`（失败/中断输出）跳过不灌入上下文。
+- 本次只新增服务方法，**尚未在 `AiCodeGeneratorServiceFactory` 或 `AppServiceImpl` 中调用**，故现有 HTTP / SSE 链路行为不变，`project-guide.md` 未改。
+- 验证：`mvnw -B compile`，`BUILD SUCCESS`；未启动服务、未跑测试、未连接真实 MySQL。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 3.28 Service 方法表新增一行，并修正「待补充」中已失效的「存储 Bean 已就绪但未接入 `ChatMemory`」。
+
+### 变更（Changed，2026-12-05，门面改为经工厂按 appId 取 AI 服务实例）
+
+- `core/AiCodeGeneratorFacade.java`：`@Resource AiCodeGeneratorService` 改为 `@Resource AiCodeGeneratorServiceFactory`，4 处生成调用改为 `getAiCodeGeneratorService(appId).generate*Code(String.valueOf(appId), prompt)`；同步方法在方法体首行取实例，流式方法把取实例放进 `Supplier` 内（仍在 `Flux.defer` 里，未订阅不会取实例）。对外方法签名与异常行为不变。
+- `ai/AiCodeGeneratorServiceFactory.java`：`buildAiCodeGeneratorService` 与 `@Bean aiCodeGeneratorService()` 合并为共用私有 `createAiCodeGeneratorService()`；缓存加载时多打一行 `info` 日志。关键修正：按 appId 缓存的代理也改用 `chatMemoryProvider`，因为接口方法带 `@MemoryId`，LangChain4j 会拒绝配单个 `chatMemory` 的组合（见 [pitfalls.md](pitfalls.md) P-35 的「连带约束」）。`@Bean` 保留，`AiCodeGeneratorServiceTest` 仍注入它真实调用模型。
+- 测试：`AiCodeGeneratorFacadeSaveTest` / `AiCodeGeneratorFacadeStreamTest` 增加 `@Mock AiCodeGeneratorServiceFactory`，`@BeforeEach` 用 `Mockito.lenient()` 固定返回同一个 mock，原有存根与断言不变。
+- 验证：`mvnw -B test "-Dtest=AiCodeGeneratorFacadeSaveTest,AiCodeGeneratorFacadeStreamTest,ZhAiCodeMptherApplicationTests"`，`Tests run: 17, Failures: 0, Errors: 0`，`BUILD SUCCESS`；未启动服务、未真实调用模型。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 3.19「实例缓存」、3.22「注册方式」改写；[pitfalls.md](pitfalls.md) P-35 补「连带约束」；链路与接口未变，[project-guide.md](project-guide.md) 未改。
+- 另：`getAiCodeGeneratorService` 补注释说明 `Cache#get(key, loader)` 的「未命中即构建并写回缓存、同 key 并发只计算一次」语义（易被误读为只做查询），仅注释改动，行为与编译结果不变。
+
+### 变更（Changed，2026-12-05，AI 服务实例缓存增加移除日志）
+
+- `ai/AiCodeGeneratorServiceFactory.java`：类上新增 Lombok `@Slf4j`（该类原本没有 logger 字段，直接用 `log` 会报「找不到符号」），Caffeine 的 `removalListener` 改为 `log.info("AI 服务实例移出缓存，appId: {}, 原因: {}", key, cause)`，`cause` 为 `RemovalCause`（`EXPIRED` 过期 / `SIZE` 容量淘汰 / `EXPLICIT` 手动删除），不打印 `value`（动态代理 `toString` 无信息量）。
+- 日志级别取 `info`：单个应用约 30 分钟才可能出现一次，量级很小，便于观测缓存回收。
+- 验证：`mvnw -B compile`，`BUILD SUCCESS`；未启动服务、未跑测试。
+
+### 变更（Changed，2026-12-05，AI 服务实例接入 Caffeine 缓存）
+
+- `ai/AiCodeGeneratorServiceFactory.java`：新增 `Cache<Long, AiCodeGeneratorService>` 字段（`Caffeine.newBuilder()`，`maximumSize(1000)`、`expireAfterWrite(30 分钟)`、`expireAfterAccess(10 分钟)`）；`getaiCodeGeneratorService(Long)` 更名为 `getAiCodeGeneratorService(Long appId)`，改为先查缓存、未命中才由私有 `buildAiCodeGeneratorService` 建代理；`appId` 为 `null` 时抛 `IllegalArgumentException`。原方法无调用方，重命名不影响现有链路。
+- 缓存只缓存「按 appId 绑定 `chatMemory` 的代理」；`@Bean aiCodeGeneratorService()`（`chatMemoryProvider` 版）未变，门面与 HTTP / SSE 接口行为也不变。
+- 过期不会丢上下文：`MessageWindowChatMemory` 自身无消息列表，`messages()` 每次从 `ChatMemoryStore` 按 id 读取，因此重建代理后仍能读到 Redis / 内存里的历史。
+- 验证：`mvnw -B test "-Dtest=RedisChatMemoryStoreConfigTest,ZhAiCodeMptherApplicationTests"`，`Tests run: 6, Failures: 0, Errors: 0`，`BUILD SUCCESS`；未启动服务、未调用模型。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 3.19 新增「实例缓存」说明、依赖清单 `caffeine` 行改为已有使用方；无新接口与链路，[project-guide.md](project-guide.md) 未改。
+
+### 新增（Added，2026-12-05，本地缓存 Caffeine 依赖）
+
+- `pom.xml` 新增 `com.github.ben-manes.caffeine:caffeine`（无显式版本，由 `spring-boot-starter-parent` 统一管理，实际解析为 `3.2.4`，scope `compile`），用于 Java 进程内缓存。
+- 本次只加依赖：未引入 `spring-boot-starter-cache`，因此没有 `@EnableCaching` / `@Cacheable` / `CacheManager` 注解驱动；使用方式为 `Caffeine.newBuilder().maximumSize(...).expireAfterWrite(...)` 直接构建 `Cache`。当前代码中尚无使用方，未新增配置项、Bean 或接口。
+- 验证：`mvnw -B dependency:tree "-Dincludes=com.github.ben-manes.caffeine:caffeine"` 输出 `com.github.ben-manes.caffeine:caffeine:jar:3.2.4:compile`，`BUILD SUCCESS`；未改主代码，未启动服务。
+- 文档同步：[file-class-reference.md](file-class-reference.md) 技术栈表与依赖清单各新增一行；无新功能链路，[project-guide.md](project-guide.md) 未改。
+
+### 记录（Noted，2026-12-05，IDEA 运行测试报 NoSuchMethodError）
+
+- IDEA 2025.1.4.1 运行测试时报 `NoSuchMethodError: MethodSelector.getMethodParameterTypes()`：IDEA 自带的 JUnit 运行器与 Spring Boot 4.1.2 管理的 JUnit 6 不兼容，问题不在项目代码，Maven 下运行不受影响。本次未改代码和依赖，已记入 [pitfalls.md](pitfalls.md) P-36，并写明处理办法：升级 IDEA 到 2025.2 及以上，或改用 Maven 运行测试。
+
+### 变更（Changed，2026-12-05，对话记忆接入 AI 链路）
+
+- `ai/AiCodeGeneratorService.java`：4 个方法统一为 `(@MemoryId String memoryId, @UserMessage String prompt)`，新增 `dev.langchain4j.service.MemoryId` / `UserMessage` 导入。`prompt` 必须显式标 `@UserMessage`，否则只在代理调用时抛 `IllegalConfigurationException`（见 [pitfalls.md](pitfalls.md) P-35）。
+- `ai/AiCodeGeneratorServiceFactory.java`：`AiServices.builder(...)` 新增 `chatMemoryProvider(memoryId -> MessageWindowChatMemory.builder().id(memoryId).maxMessages(maxMessages).chatMemoryStore(store).build())`；存储改用 `ObjectProvider<RedisChatMemoryStore>` 获取，取不到时降级为 `InMemoryChatMemoryStore`，保证未配 Redis 的环境仍能启动。
+- `core/AiCodeGeneratorFacade.java`：4 处调用把已有 `appId` 以 `String.valueOf(appId)` 作为记忆 id 传入，同一应用的多轮生成共享模型上下文；门面对外方法签名未变，因此 HTTP / SSE 接口入参、返回与路由均无变化。
+- `application.yml`：`zh.chat-memory` 新增 `max-messages: 10`（单个记忆窗口保留消息条数）；`application-local.yml` 与数据库未动，无新增 Maven 依赖、无新增类与端点。
+- 测试适配新签名：`AiCodeGeneratorServiceTest` 4 例传入记忆 id，`AiCodeGeneratorFacadeSaveTest` / `AiCodeGeneratorFacadeStreamTest` 改存根为 `(Mockito.anyString(), Mockito.eq(PROMPT))`。
+- 同日「Redis 对话记忆存储」条目中「只注册未使用、`AiServices.builder` 仍未调用 `.chatMemoryStore(...)`」的结论到本次失效：存储 Bean 已接入 `ChatMemory`，按 `appId` 落 Redis。
+
+### 验证（Verified，2026-12-05，对话记忆接入）
+
+- JDK 21 执行 `mvnw -B test "-Dtest=AiCodeGeneratorFacadeSaveTest,AiCodeGeneratorFacadeStreamTest,RedisChatMemoryStoreConfigTest,RedisConfigTest,ZhAiCodeMptherApplicationTests"`：`Tests run: 26, Failures: 0, Errors: 0`，`BUILD SUCCESS`（门面 7 + 9、存储配置 5、通用客户端 4、上下文加载 1）；`contextLoads` 通过说明工厂在无 Redis 连接下也能构建代理 Bean。
+- 真实链路：`mvnw -B test "-Dtest=AiCodeGeneratorServiceTest#generateHtmlCode"` 通过（18.12 s）；`redis-cli --scan --pattern "chat:memory:*"` 返回 `"chat:memory:1001"`，`ttl chat:memory:1001` 为 `3599`，与 `zh.chat-memory.ttl: 3600` 一致——确认读写真实发生。
+- `llen chat:memory:1001` 返回 `WRONGTYPE`，证实 `store-type: STRING` 下整个消息列表被序列化为单个 String 值，只能用 `GET` / `STRLEN` 读取，`store-type: JSON` 需 RedisJSON。
+- 本轮未执行 `mvnw spring-boot:run`，没有后台进程遗留，8123 未被占用。
+
+### 新增（Added，2026-12-05）
+
+#### Redis 对话记忆存储
+
+- 新增 `config/RedisChatMemoryStoreConfig.java`：存在 `spring.data.redis.host` 时注册 LangChain4j `RedisChatMemoryStore` Bean（`langchain4j-community-redis`），按「key 前缀 + memoryId」保存序列化后的消息列表；未配置 host 时不创建 Bean，应用照常启动。
+- 连接参数复用 `spring.data.redis.host` / `port` / `password`，记忆参数读 `zh.chat-memory.*`：`key-prefix` 默认 `chat:memory:`、`ttl` 默认 `3600` 秒（`0` 表示不过期）、`store-type` 默认 `STRING`（`JSON` 需 Redis 加载 RedisJSON 模块）。配置块写在 `application.yml`，`application-local.yml` 未改动。
+- 密码非空白时才设置 `user = default` 与 `password`，无密码不传该两项；校验 host 非空白、port `1~65535`、前缀非空白、`ttl` 非负，不合规在 Bean 创建阶段抛 `IllegalArgumentException`（见 [pitfalls.md](pitfalls.md) P-34）。
+- 本次只注册存储 Bean：`AiCodeGeneratorServiceFactory` 仍未调用 `.chatMemoryStore(...)`，`chat_history` 表、SSE 链路、代码落盘与依赖均未改动，没有新增 HTTP 接口。该存储在内部自建 Jedis 连接，不复用也不共享 `RedisConfig` 的 `JedisPooled` 连接池，`spring.data.redis.database` / `timeout` 对记忆存储无效。
+- 新增 `config/RedisChatMemoryStoreConfigTest.java`，5 例：默认值不认证、有密码走 `default` 用户、空白密码跳过认证、无 host 不创建 Bean、四类非法参数拒绝；`mockConstruction` 捕获构造参数，不连接 Redis。
+- 文档同步：类清单新增 3.15.2，技术栈行、目录结构、`zh.chat-memory.*` 配置项与 `langchain4j-community-redis` 依赖说明更新；[pitfalls.md](pitfalls.md) 新增 P-34；[project-guide.md](project-guide.md) 5.1.1 由「仅通用客户端」扩为「客户端 + 对话记忆存储」。2026-12-03 条目中「不接入 AI 对话记忆」的结论以本次为准：存储 Bean 已注册，`ChatMemory` 仍未接入。
+
+### 验证（Verified，2026-12-05）
+
+- JDK 21 执行 `mvnw -B test "-Dtest=RedisChatMemoryStoreConfigTest,RedisConfigTest"`：`Tests run: 9, Failures: 0, Errors: 0`（对话记忆存储 5 例、通用客户端 4 例），`BUILD SUCCESS`；Mock 存储与客户端构造，未连接 Redis、未启动服务、未调用模型，8123 未被占用。
+- 测试仅注册 `RedisChatMemoryStoreConfig` 并加载 `application-local.yml` + `application.yml`，用 `MockEnvironment` 隔离本机环境变量，保证默认值用例可重复。
+- `WRONGPASS`、库号固定为 `0`、`JSON` 需 RedisJSON 三项限制来自构造参数核对与编码阶段观察，未做真实 Redis 连接实测；后续把存储接入 `ChatMemory` 时需按实际 Redis 配置复测。
+
+### 新增（Added，2026-12-03）
+
+- `application-local.yml` 新增 `spring.data.redis.*` 通用 Redis 连接配置，默认 `localhost:6379`、数据库 `0`、无密码、连接与读写超时 `2000` 毫秒；支持 `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`REDIS_DATABASE`、`REDIS_TIMEOUT` 环境变量覆盖。
+- 新增 `config/RedisConfig.java`，存在 host 配置时手动注册 `JedisPooled` Bean，校验连接参数，容器关闭时自动关闭连接池；不接入 AI 对话记忆或向量存储，不新增业务接口。
+- 新增 `config/RedisConfigTest.java`，4 例配置测试通过，验证默认值、参数覆盖、客户端关闭、未配置时不创建 Bean 及非法参数校验；模拟客户端构造，不依赖 Redis、数据库或模型服务。
+- `pom.xml` 引入 `dev.langchain4j:langchain4j-community-redis`，复用 `${langchain4j.version}`（`1.23.0-beta33`），提供 Redis 向量存储集成依赖；本次未增加 Redis 连接配置或业务代码。自 `1.0.0-beta1` 起，原 `langchain4j-redis` 已迁移并更名为该 community 模块。
+
+### 修复（Fixed，2026-12-02）
+
+- `application-local.yml` 的 `streaming-chat-model` 新增 `custom-parameters.thinking.type: disabled`，流式请求体携带 `"thinking": {"type": "disabled"}` 关闭 `deepseek-flash` 默认思考模式，修复 `chatToGenCode` 偶发 `BizException: AI 返回内容为空`（见 pitfalls P-33）。同步 `chat-model` 未改动。
+- 验证：JDK 21 运行真实调用 `AiCodeGeneratorServiceTest#generateHtmlCodeStream` 通过，请求日志含 `thinking` 字段。
 
 ### 新增（Added，2026-12-01）
 

@@ -18,20 +18,20 @@ class AiCodeGeneratorServiceTest {
 
     @Test
     void generateHtmlCode() {
-        HtmlCodeResult result = aiCodeGeneratorService.generateHtmlCode("做个zh的博客，尽量不超过20行");
+        HtmlCodeResult result = aiCodeGeneratorService.generateHtmlCode("1001", "做个zh的博客，尽量不超过20行");
         Assertions.assertNotNull(result);
     }
 
     @Test
     void generateMultiFileCode() {
-        MultiFileCodeResult result = aiCodeGeneratorService.generateMultiFileCode("做个zh的留言板，尽量不超过50行");
+        MultiFileCodeResult result = aiCodeGeneratorService.generateMultiFileCode("1001", "做个zh的留言板，尽量不超过50行");
         Assertions.assertNotNull(result);
     }
 
     @Test
     void generateHtmlCodeStream() {
         // 阻塞收集全部片段，仅用于测试
-        List<String> chunks = aiCodeGeneratorService.generateHtmlCodeStream("做个zh的博客，尽量不超过20行")
+        List<String> chunks = aiCodeGeneratorService.generateHtmlCodeStream("1001", "做个zh的博客，尽量不超过20行")
                 .collectList()
                 .block();
         Assertions.assertNotNull(chunks);
@@ -40,7 +40,7 @@ class AiCodeGeneratorServiceTest {
 
     @Test
     void generateMultiFileCodeStream() {
-        List<String> chunks = aiCodeGeneratorService.generateMultiFileCodeStream("做个zh的留言板，尽量不超过50行")
+        List<String> chunks = aiCodeGeneratorService.generateMultiFileCodeStream("1001", "做个zh的留言板，尽量不超过50行")
                 .collectList()
                 .block();
         Assertions.assertNotNull(chunks);

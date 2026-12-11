@@ -3,6 +3,7 @@ package com.zh.zhaicodempther.core;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.IdUtil;
 import com.zh.zhaicodempther.ai.AiCodeGeneratorService;
+import com.zh.zhaicodempther.ai.AiCodeGeneratorServiceFactory;
 import com.zh.zhaicodempther.ai.model.HtmlCodeResult;
 import com.zh.zhaicodempther.ai.model.MultiFileCodeResult;
 import com.zh.zhaicodempther.constant.AppConstant;
@@ -40,6 +41,12 @@ class AiCodeGeneratorFacadeSaveTest {
     @Mock
     private AiCodeGeneratorService aiCodeGeneratorService;
 
+    /**
+     * 门面按 appId 从工厂取实例，这里固定返回同一个 mock
+     */
+    @Mock
+    private AiCodeGeneratorServiceFactory aiCodeGeneratorServiceFactory;
+
     @InjectMocks
     private AiCodeGeneratorFacade aiCodeGeneratorFacade;
 
@@ -57,6 +64,9 @@ class AiCodeGeneratorFacadeSaveTest {
     void setUp() {
         appId = IdUtil.getSnowflakeNextId();
         dirsBefore = listOutputDirs();
+        Mockito.lenient()
+                .when(aiCodeGeneratorServiceFactory.getAiCodeGeneratorService(Mockito.anyLong()))
+                .thenReturn(aiCodeGeneratorService);
     }
 
     @AfterEach
@@ -69,14 +79,14 @@ class AiCodeGeneratorFacadeSaveTest {
         HtmlCodeResult result = new HtmlCodeResult();
         result.setHtmlCode("<!DOCTYPE html>\n<html><body>登录</body></html>");
         result.setDescription("登录页");
-        Mockito.when(aiCodeGeneratorService.generateHtmlCode(PROMPT)).thenReturn(result);
+        Mockito.when(aiCodeGeneratorService.generateHtmlCode(Mockito.anyString(), Mockito.eq(PROMPT))).thenReturn(result);
 
         File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId));
 
         Assertions.assertTrue(dir.isDirectory(), "输出目录未生成");
         Assertions.assertEquals("html_" + appId, dir.getName(), "目录名应包含传入的应用 ID");
         Assertions.assertEquals(result.getHtmlCode(), readFile(dir, "index.html"));
-        Mockito.verify(aiCodeGeneratorService, Mockito.never()).generateMultiFileCode(Mockito.anyString());
+        Mockito.verify(aiCodeGeneratorService, Mockito.never()).generateMultiFileCode(Mockito.anyString(), Mockito.anyString());
     }
 
     @Test
@@ -85,7 +95,7 @@ class AiCodeGeneratorFacadeSaveTest {
         result.setHtmlCode("<link rel=\"stylesheet\" href=\"style.css\">");
         result.setCssCode("body{margin:0}");
         result.setJsCode("console.log('hi');");
-        Mockito.when(aiCodeGeneratorService.generateMultiFileCode(PROMPT)).thenReturn(result);
+        Mockito.when(aiCodeGeneratorService.generateMultiFileCode(Mockito.anyString(), Mockito.eq(PROMPT))).thenReturn(result);
 
         File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId));
 
@@ -99,7 +109,7 @@ class AiCodeGeneratorFacadeSaveTest {
     void multiFile_missingCode_writeEmptyFile() {
         MultiFileCodeResult result = new MultiFileCodeResult();
         result.setHtmlCode("<html></html>");
-        Mockito.when(aiCodeGeneratorService.generateMultiFileCode(PROMPT)).thenReturn(result);
+        Mockito.when(aiCodeGeneratorService.generateMultiFileCode(Mockito.anyString(), Mockito.eq(PROMPT))).thenReturn(result);
 
         File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.MULTI_FILE, appId));
 
@@ -110,7 +120,7 @@ class AiCodeGeneratorFacadeSaveTest {
 
     @Test
     void html_nullResult_throwsAndNothingSaved() {
-        Mockito.when(aiCodeGeneratorService.generateHtmlCode(PROMPT)).thenReturn(null);
+        Mockito.when(aiCodeGeneratorService.generateHtmlCode(Mockito.anyString(), Mockito.eq(PROMPT))).thenReturn(null);
 
         Assertions.assertThrows(BizException.class,
                 () -> aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId));
@@ -132,7 +142,7 @@ class AiCodeGeneratorFacadeSaveTest {
         first.setHtmlCode("<html>第一版</html>");
         HtmlCodeResult second = new HtmlCodeResult();
         second.setHtmlCode("<html>第二版</html>");
-        Mockito.when(aiCodeGeneratorService.generateHtmlCode(PROMPT)).thenReturn(first, second);
+        Mockito.when(aiCodeGeneratorService.generateHtmlCode(Mockito.anyString(), Mockito.eq(PROMPT))).thenReturn(first, second);
 
         File dir = track(aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId));
         File updatedDir = aiCodeGeneratorFacade.generateAndSaveCode(PROMPT, CodeGenTypeEnum.HTML, appId);

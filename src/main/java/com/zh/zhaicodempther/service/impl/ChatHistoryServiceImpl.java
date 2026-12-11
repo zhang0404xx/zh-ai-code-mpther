@@ -19,7 +19,12 @@ import com.zh.zhaicodempther.model.enums.UserRoleEnum;
 import com.zh.zhaicodempther.model.vo.ChatHistoryPageVo;
 import com.zh.zhaicodempther.model.vo.ChatHistoryVo;
 import com.zh.zhaicodempther.service.ChatHistoryService;
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.data.message.ChatMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.memory.chat.MessageWindowChatMemory;
 import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -32,6 +37,7 @@ import java.util.List;
  *
  * @author zh
  */
+@Slf4j
 @Service
 public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatHistory> implements ChatHistoryService {
 
@@ -145,5 +151,55 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
 
     private void checkPositiveId(Long id, String message) {
         ThrowUtils.throwIf(id == null || id <= 0, ErrorCode.BAD_REQUEST, message);
+    }
+
+    @Override
+    public int loadChatHistoryToMemory(long appId, MessageWindowChatMemory chatMemory, int maxCount) {
+        if (appId <= 0 || chatMemory == null || maxCount <= 0) {
+            log.warn("加载对话历史参数不合法，appId: {}, maxCount: {}", appId, maxCount);
+            return 0;
+        }
+        // 记忆加载失败不应影响本次生成（模型仍然可以只带当前消息回答），因此整段兜底为 warn + 返回 0
+        try {
+            // 当前用户消息已入库，所以最新一条要跳过：多取 1 条，再丢掉第一个
+            List<ChatHistory> records = this.list(QueryWrapper.create()
+                    .eq(ChatHistory::getAppId, appId)
+                    .orderBy(ChatHistory::getCreateTime, false).orderBy(ChatHistory::getId, false)
+                    .limit(maxCount + 1));
+            if (CollUtil.isEmpty(records) || records.size() <= 1) {
+                return 0;
+            }
+            // 查询结果是「新 → 老」；去掉当前用户消息后反转为「老 → 新」，记忆必须按时间正序追加
+            List<ChatHistory> history = new ArrayList<>(records.subList(1, records.size()));
+            Collections.reverse(history);
+            // 先清空：清空同时会删除 ChatMemoryStore 里该 id 的存量消息，避免重复加载叠加
+            chatMemory.clear();
+            int loaded = 0;
+            for (ChatHistory record : history) {
+                if (record == null || StrUtil.isBlank(record.getMessage())) {
+                    continue;
+                }
+                ChatHistoryMessageTypeEnum messageType = ChatHistoryMessageTypeEnum.getEnumByValue(record.getMessageType());
+                if (messageType == null) {
+                    continue;
+                }
+                ChatMessage chatMessage;
+                if (messageType == ChatHistoryMessageTypeEnum.USER) {
+                    chatMessage = UserMessage.from(record.getMessage());
+                } else if (messageType == ChatHistoryMessageTypeEnum.AI) {
+                    chatMessage = AiMessage.from(record.getMessage());
+                } else {
+                    // AI_ERROR 是失败/中断输出，灌进上下文会误导模型
+                    continue;
+                }
+                chatMemory.add(chatMessage);
+                loaded++;
+            }
+            log.debug("加载对话历史完成，appId: {}, 加载条数: {}", appId, loaded);
+            return loaded;
+        } catch (RuntimeException e) {
+            log.warn("加载对话历史失败，appId: {}, maxCount: {}", appId, maxCount, e);
+            return 0;
+        }
     }
 }

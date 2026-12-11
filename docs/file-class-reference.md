@@ -3,7 +3,7 @@
 > 本文件说明项目目录结构、各文件职责、类与 Bean 的职责边界，以及配置项与对外端点。
 > **维护约定**：新增/删除/重命名文件、新增类或 Bean、调整配置项与端点时，同步更新本文件，并在 [changelog.md](changelog.md) 记录变更；若有功能 / 链路新增，同步更新 [project-guide.md](project-guide.md)（无新增则不改）。
 >
-> 最后更新：2026-12-01
+> 最后更新：2026-12-11（SSE 流内 `event:error` + 全局异常 SSE 守卫 + 代码块围栏容错；记忆窗口 80，批量写入 3～5 文件）
 
 ## 一、技术栈
 
@@ -17,8 +17,10 @@
 | 持久层      | MyBatis-Flex 1.11.8（`mybatis-flex-spring-boot4-starter`），代码生成用 `mybatis-flex-codegen` |
 | 连接池      | HikariCP（版本由 Boot 管理）                                                                 |
 | 工具库      | Hutool 5.8.25                                                                         |
+| 本地缓存     | Caffeine 3.2.4（版本由 Boot 管理），直接使用 `Caffeine.newBuilder()` 建缓存；未引入 `spring-boot-starter-cache`，无 `@EnableCaching` 注解驱动 |
 | 接口文档     | springdoc-openapi 3.2.0 + Knife4j UI 4.5.0                                            |
-| AI 框架    | LangChain4j 1.23.0（Spring Boot 4 starter `1.23.0-beta33`，OpenAI 兼容协议 + `@AiService`）     |
+| AI 框架    | LangChain4j 1.23.0（Spring Boot 4 starter `1.23.0-beta33`，OpenAI 兼容协议 + `@AiService`）；`ReasoningStreamingChatModelConfig` 另手动注册开启思考的推理流式模型 Bean（默认 `zh.reasoning-chat-model.enabled=false`，已接入 3.19 工厂的 Vue 工具模式专用代理（复合缓存 key））；`ai/tools/CodeFileWriteTool` 以 `.tools(...)` 注册单文件与 3～5 文件批量工具     |
+| Redis 集成 | `langchain4j-community-redis:1.23.0-beta33`，`RedisConfig` 注册通用 `JedisPooled` 客户端（暂无使用方），`RedisChatMemoryStoreConfig` 注册 `RedisChatMemoryStore` 对话记忆存储；该存储已由 `AiCodeGeneratorServiceFactory` 的 `chatMemoryProvider` 接入 AI 链路（`memoryId` 取 `appId` 字符串），未配置 Redis 时降级为进程内记忆；仍未创建向量存储 |
 | 端口 / 上下文 | `8123` / `/api`                                                                       |
 
 ## 二、目录结构
@@ -40,7 +42,9 @@ zh-ai-code-mpther
 │   ├── ZhAiCodeMptherApplication.java  # 启动类
 │   ├── ai/
 │   │   ├── AiCodeGeneratorService.java        # AI 代码生成服务接口（LangChain4j AI Service）
-│   │   ├── AiCodeGeneratorServiceFactory.java # AI 服务工厂（@Configuration，注册代理 Bean）
+│   │   ├── AiCodeGeneratorServiceFactory.java # AI 服务工厂（@Configuration，注册代理 Bean + chatMemoryProvider + tools）
+│   │   ├── tools/                            # AI 可调用工具（@Tool）
+│   │   │   └── CodeFileWriteTool.java        # 单文件 / 3～5 文件批量写入（@ToolMemoryId 隔离，逐项结果）
 │   │   └── model/                             # 结构化输出结果（HtmlCodeResult / MultiFileCodeResult）
 │   ├── core/
 │   │   ├── AiCodeGeneratorFacade.java  # 代码生成门面（按类型生成 + 落盘，同步 / 流式两个入口）
@@ -65,14 +69,17 @@ zh-ai-code-mpther
 │   ├── config/
 │   │   ├── CorsConfig.java              # 全局跨域配置
 │   │   ├── JsonConfig.java              # 全局 JSON 配置（Long 序列化为字符串）
-│   │   └── Knife4jConfig.java          # 接口文档配置
+│   │   ├── Knife4jConfig.java          # 接口文档配置
+│   │   ├── RedisConfig.java             # 通用 Redis 客户端配置
+│   │   ├── RedisChatMemoryStoreConfig.java # Redis 对话记忆存储配置
+│   │   └── ReasoningStreamingChatModelConfig.java # DeepSeek 深度推理流式模型配置（默认不启用）
 │   ├── controller/
 │   │   ├── AppController.java          # 应用管理、SSE 生成与部署（用户 8 个 + 管理员 4 个）
 │   │   ├── ChatHistoryController.java  # 应用游标历史、管理员分页（受控只读接口）
 │   │   ├── DemoController.java         # 分页/删除/异常示例接口
 │   │   ├── FileController.java         # 图片上传与公开访问（/file/upload、/file/images/{filename}）
 │   │   ├── HealthController.java       # 健康检查接口
-│   │   ├── StaticResourceController.java # 生成网站静态资源预览（/static/{deployKey}/**）
+│   │   ├── StaticResourceController.java # 生成网站静态资源预览（/static/{deployKey}/**，先校验应用存在）
 │   │   ├── UserController.java         # 用户 CRUD 接口（生成，路径 /user）
 │   │   └── UsersController.java        # 用户分页示例接口（路径 /users）
 │   ├── mapper/
@@ -88,7 +95,7 @@ zh-ai-code-mpther
 │   ├── model/
 │   │   ├── UserVO.java                 # 用户视图对象（示例）
 │   │   ├── dto/                        # app/ 请求；chatHistory/ 含 ChatHistoryAppQueryRequest / ChatHistoryQueryRequest
-│   │   ├── enums/                      # UserRoleEnum / CodeGenTypeEnum / ChatHistoryMessageTypeEnum
+│   │   ├── enums/                      # UserRoleEnum / CodeGenTypeEnum（含 OutputMode 落盘方式）/ ChatHistoryMessageTypeEnum
 │   │   ├── vo/                         # 视图对象（含 AppVo / ChatHistoryVo / ChatHistoryPageVo）
 │   │   └── entity/                     # 实体（App / ChatHistory / User）
 │   ├── exception/
@@ -99,17 +106,25 @@ zh-ai-code-mpther
 │       └── MyBatisFlexGenerator.java   # MyBatis-Flex 代码生成器（main 直接运行）
 ├── src/main/resources/
 │   ├── application.yml                 # 应用配置
-│   └── prompt/                         # AI 系统提示词（html / multi-file 两份）
+│   └── prompt/                         # AI 系统提示词（html / multi-file / vue-project 三份，vue 含 appDir 模板变量）
 └── src/test/java/com/zh/zhaicodempther/
     ├── ZhAiCodeMptherApplicationTests.java # 上下文加载测试
     ├── core/AiCodeGeneratorFacadeTest.java # 门面端到端测试（同步 / 流式生成 + 落盘，真实调用 DeepSeek）
     ├── core/AiCodeGeneratorFacadeSaveTest.java   # 门面同步单元测试（Mock AI 服务，校验保存执行器落盘 / 空结果 / 空类型）
-    ├── core/AiCodeGeneratorFacadeStreamTest.java # 门面流式单元测试（Mock AI 服务，校验透传 / 解析落盘 / 异常）
+    ├── core/AiCodeGeneratorFacadeStreamTest.java # 门面流式单元测试（Mock AI 服务，校验透传 / 解析落盘 / 异常 / 工具模式校验，12 例）
+    ├── core/parser/CodeParserTest.java   # 代码块围栏容错、截断兜底与诊断串（8 例）
+    ├── controller/AppControllerStreamErrorTest.java # SSE 流内 error 事件与 done 互斥（3 例）
+    ├── exception/GlobalExceptionHandlerTest.java # SSE 响应下跳过 JSON 错误体（3 例）
     ├── controller/FileUploadAndAppUpdateTest.java # 上传 URL → 图片访问 → 封面更新，20 个隔离用例
     ├── service/impl/AppServiceImplDeployTest.java # HTTP 部署与服务测试（Mock 登录和数据库，真实复制隔离文件）
     ├── service/impl/ChatHistoryServiceImplTest.java # 历史服务、游标及 SQL 条件（12 例）
     ├── service/impl/AppServiceImplChatHistoryTest.java # 流式持久化及关联删除（14 例）
     ├── controller/ChatHistoryControllerTest.java # MockMvc + 真实权限切面（8 例）
+    ├── controller/StaticResourceControllerTest.java # 预览应用存在性闸门（5 例，Mock AppService）
+    ├── config/RedisConfigTest.java # 通用 Redis 客户端配置（4 例，模拟构造）
+    ├── config/RedisChatMemoryStoreConfigTest.java # 对话记忆存储配置（5 例，模拟构造）
+    ├── ai/AiCodeGeneratorServiceFactoryTest.java # 实例缓存、历史回灌与推理代理（4 例，Mock 依赖）
+    ├── ai/tools/CodeFileWriteToolTest.java # 单文件与批量工具（13 例，真实写盘到测试应用目录后清理）
     └── ai/AiCodeGeneratorServiceTest.java  # AI 生成测试（真实调用 DeepSeek）
 ```
 
@@ -213,6 +228,7 @@ zh-ai-code-mpther
 | `Exception`（兜底） | 50000，堆栈只进日志 | `error` |
 
 - **响应格式**：`build` 显式设置 `application/json`，避免 SSE 接口流开始前的参数 / 鉴权异常受 `text/event-stream` 协商影响而无法写出 `Result`（P-29）；流已开始后不能切换为 JSON 响应。
+- **SSE 守卫**（2026-12-11 新增）：兜底分支签名改为 `handleException(Exception, HttpServletResponse)`，当 `response.isCommitted()` 或 `getContentType()` 为 `text/event-stream` 时记 `error` 日志后 `return null`（未提交时先把状态码置 500），不再让 Jackson 往已锁定的 `text/event-stream` 写 JSON，从而消除 `HttpMessageNotWritableException` 与 `Failure in @ExceptionHandler` 刷屏（P-46）。流内错误由 `AppController#onErrorResume` 发 `event:error` 承载（P-46 / 3.24）。返回 `null` 已核对 Spring 7 安全：`HttpEntityMethodProcessor` 在 `setRequestHandled(true)` 后判断 `null` 直接 return。
 - **注意**：表内为业务码；受 P-16 影响，当前所有分支的 HTTP 状态均为 400
 - **注意**：兜底分支对外只返回通用文案，不泄露堆栈与内部实现细节
 
@@ -300,6 +316,39 @@ zh-ai-code-mpther
 - **配置项**：`zh.cors.allowed-origin-patterns`（默认 `*`）、`allowed-methods`（默认 7 个方法）、`allowed-headers`（默认 `*`，回显请求头）、`exposed-headers`（默认空）、`allow-credentials`（默认 false）、`max-age`（默认 3600 秒）
 - **注意**：`UrlBasedCorsConfigurationSource` 匹配 servletPath，**不含** `context-path=/api`，所以注册 `/**`；将来引入 Spring Security 时需确保 CORS 在其之前（或 `http.cors()` 复用同一 `CorsConfigurationSource`）
 
+### 3.15.1 `RedisConfig`（`@Configuration`）
+- **路径**：`src/main/java/com/zh/zhaicodempther/config/RedisConfig.java`
+- **职责**：读取 `spring.data.redis.*`，手动注册 `JedisPooled` Bean；Jedis 由 LangChain4j Redis 依赖传递引入，不依赖 Spring Data Redis 自动配置。
+- **启用条件**：存在 `spring.data.redis.host` 配置；local profile 已提供默认值。
+- **连接参数**：host、port、password、database、timeout（毫秒，同时用于连接与读写）；无密码时不设置认证，密码原样传入。
+- **生命周期**：连接池按命令调用获取连接，容器关闭时通过 `destroyMethod = "close"` 释放；不在启动阶段发送命令或创建向量索引。
+- **使用方式**：业务类构造器注入 `JedisPooled`，再调用 `get` / `set` 等命令；本次没有修改任何现有业务调用链。
+- **测试**：`src/test/java/com/zh/zhaicodempther/config/RedisConfigTest.java`，4 例覆盖 local 默认配置、参数覆盖、关闭客户端、无 host 不创建 Bean 及非法参数校验，模拟客户端构造，不连接 Redis。
+
+### 3.15.2 `RedisChatMemoryStoreConfig`（`@Configuration`）
+
+- **路径**：`src/main/java/com/zh/zhaicodempther/config/RedisChatMemoryStoreConfig.java`
+- **职责**：注册 LangChain4j `RedisChatMemoryStore` Bean（`dev.langchain4j.community.store.memory.chat.redis`），把对话消息按「`key-prefix` + `memoryId`」序列化写入 Redis，用于跨重启保留模型上下文
+- **启用条件**：与 3.15.1 一致，存在 `spring.data.redis.host`；未配置时不创建 Bean，应用照常启动
+- **参数来源**：host / port / password 复用 `spring.data.redis.*`（仅 `application-local.yml`）；key 前缀、TTL、存储类型读 `zh.chat-memory.*`（`application.yml`）
+- **认证规则**：密码非空白时才传 `user = default` + `password`，无密码不传该两项（存储构造器对非 `null` 密码做 `ensureNotBlank`，传空串会在启动阶段报错，见 pitfalls P-34）
+- **校验**：host 非空白、port `1~65535`、前缀非空白、`ttl >= 0`（`0` 表示不过期），不满足抛 `IllegalArgumentException`
+- **连接归属**：该存储在内部自建 Jedis 连接，**不复用 3.15.1 的 `JedisPooled`，也不共享其连接池**；构造参数仅 host、port、user、password、prefix、ttl、storeType、ssl，因此 `spring.data.redis.database` / `timeout` 对记忆存储无效，始终读写 0 号库（见 pitfalls P-34）
+- **使用方式**：已由 3.19 工厂接入——`AiServices.builder(...).chatMemoryProvider(...)` 通过 `ObjectProvider<RedisChatMemoryStore>` 取本 Bean，按 `appId` 字符串作为 `memoryId` 读写记忆；未配置 `spring.data.redis.host` 时取不到该 Bean，工厂降级为 `InMemoryChatMemoryStore`，行为与接入前一致（实测：一次调用后 Redis 出现 `chat:memory:{memoryId}`，TTL 与 `zh.chat-memory.ttl` 一致）
+- **测试**：`src/test/java/com/zh/zhaicodempther/config/RedisChatMemoryStoreConfigTest.java`，5 例覆盖默认不认证、有密码走 `default` 用户、空白密码跳过认证、无 host 不创建 Bean、四类非法参数拒绝；`mockConstruction` 捕获构造参数顺序（host、port、user、password、prefix、ttl、storeType、ssl），不连接 Redis
+
+### 3.15.3 `ReasoningStreamingChatModelConfig`（`@Configuration`）
+
+- **路径**：`src/main/java/com/zh/zhaicodempther/config/ReasoningStreamingChatModelConfig.java`
+- **职责**：用 `OpenAiStreamingChatModel.builder()` 手动注册**开启深度思考**的流式模型 Bean `reasoningStreamingChatModel`，走 OpenAI 兼容协议直连 DeepSeek，供「先生成思维链再产出结果」的代码生成场景提升质量
+- **启用条件**：`@ConditionalOnProperty(prefix = "zh.reasoning-chat-model", name = "enabled", havingValue = "true")`；`application.yml` 默认 `enabled: false`，不配则不创建 Bean、应用照常启动
+- **参数来源**：`zh.reasoning-chat-model.*`（`application.yml` 默认块，`application-local.yml` 示例启用）；`base-url` / `api-key` 留空时经 `@Value` 默认值回退到 `langchain4j.open-ai.streaming-chat-model.*`，避免重复配密钥
+- **推理相关 Builder 方法**（1.23.0 核对）：`returnThinking(true)` 保留 `reasoning_content`、`sendThinking(true)` 多轮回传思维链、`reasoningEffort(...)` 仅在配置非空时下发（留空用模型默认思考深度）；该 Builder **无 `maxRetries`**（流式不重试），改用 `timeout(Duration)`
+- **max-tokens**：默认 `16384`，为思维链预留额度——思维链与最终内容共用 `max-tokens`，额度不足会导致 `content` 空（见 pitfalls P-33），本配置即该条「保留思考需放大 max-tokens」重新评估条件的落地
+- **校验**：`Assert` 校验 base-url / api-key / model-name 非空、`max-tokens > 0`、`timeout-seconds > 0`，不合规在 Bean 创建阶段抛 `IllegalArgumentException`
+- **Bean 共存**：与 starter 自动装配的 `openAiStreamingChatModel` 并存，`AiCodeGeneratorServiceFactory` 仍按 `@Resource` 字段名 `openAiStreamingChatModel` 注入，接口未标 `@AiService`，不构成按类型注入歧义
+- **现状**：**已接入 3.19 工厂的 Vue 工具模式专用代理**（`getReasoningAiCodeGeneratorService(appId)`，缓存 key 前缀 `reasoning:`）；`zh.reasoning-chat-model.enabled=false` 时本 Bean 不存在，工厂记 `warn` 后退回默认流式模型。无新增 HTTP / SSE 端点
+
 ### 3.16 `MyBatisFlexGenerator`（代码生成器，官方模板写法）
 
 - **路径**：`src/main/java/com/zh/zhaicodempther/generator/MyBatisFlexGenerator.java`
@@ -350,17 +399,50 @@ zh-ai-code-mpther
 
 | 方法 | 返回类型 | 调用模型 | 说明 |
 |---|---|---|---|
-| `generateHtmlCode(String)` | `HtmlCodeResult` | `ChatModel` | 同步，结构化输出（见 3.20） |
-| `generateMultiFileCode(String)` | `MultiFileCodeResult` | `ChatModel` | 同步，结构化输出 |
-| `generateHtmlCodeStream(String)` | `Flux<String>` | `StreamingChatModel` | 流式，返回模型原始文本片段（Markdown 代码块），不解析 |
-| `generateMultiFileCodeStream(String)` | `Flux<String>` | `StreamingChatModel` | 流式，同上 |
+| `generateHtmlCode(@MemoryId String, @UserMessage String)` | `HtmlCodeResult` | `ChatModel` | 同步，结构化输出（见 3.20） |
+| `generateMultiFileCode(@MemoryId String, @UserMessage String)` | `MultiFileCodeResult` | `ChatModel` | 同步，结构化输出 |
+| `generateHtmlCodeStream(@MemoryId String, @UserMessage String)` | `Flux<String>` | `StreamingChatModel` | 流式，返回模型原始文本片段（Markdown 代码块），不解析 |
+| `generateMultiFileCodeStream(@MemoryId String, @UserMessage String)` | `Flux<String>` | `StreamingChatModel` | 流式，同上 |
+| `generateVueProjectCodeStream(@MemoryId String, @V("appDir") String, @UserMessage String)` | `Flux<String>` | 推理 `StreamingChatModel`（仅工具模式代理） | 流式，**工具模式**：产物优先由 `writeCodeFiles` 批量写盘，尾批 / 失败项不足 3 个用 `writeCodeFile`，回复文本只是过程说明；`appDir` 注入提示词的 `{{appDir}}`，模型无需自行猜路径 |
+
+> 工具模式的产物目录与同步方法的 `{bizType}_{appId}` 命名约定一致，由门面 `appOutputDir(type, appId)` 计算后传入。
 
 - **工厂**：注入 starter 自动装配的 `ChatModel`（`chat-model.*`）与 `StreamingChatModel`（`streaming-chat-model.*`），
-  `@Bean aiCodeGeneratorService()` 用 `AiServices.builder(...).chatModel(chatModel).streamingChatModel(streamingChatModel).build()`
+  `@Bean aiCodeGeneratorService()` 用 `AiServices.builder(...).chatModel(...).streamingChatModel(...).chatMemoryProvider(...).build()`
   生成接口代理，按方法返回类型选用模型；业务中直接 `@Resource AiCodeGeneratorService` 使用
+- **对话记忆**：`chatMemoryProvider(memoryId -> MessageWindowChatMemory.builder().id(memoryId).maxMessages(maxMessages).chatMemoryStore(store).build())`，
+  与 `chatMemory` 互斥（多会话必须按 memoryId 各建窗口）；`store` 在 `@PostConstruct initChatMemoryStore()` 中解析一次并存为字段 `chatMemoryStore`，
+  取 `RedisChatMemoryStore`（3.15.2），取不到则用 `InMemoryChatMemoryStore`；全部代理与回灌共用这一个实例（见 pitfalls P-37）；
+  `maxMessages` 读 `zh.chat-memory.max-messages`（显式配置与工厂默认值均为 80，保留需求与工具进度，但不限制 token / 字节）。注意 `getIfAvailable(Supplier)` 泛型为 `Supplier<RedisChatMemoryStore>`，
+  不能传 `InMemoryChatMemoryStore::new`，需先取可空再降级
+- **实例缓存**：`getAiCodeGeneratorService(Long appId)` / `getReasoningAiCodeGeneratorService(Long appId)` 用 Caffeine 缓存「按 appId 取用的代理」，`key` 为**复合 key**（默认模型 `appId`、推理模型 `reasoning:appId`）——`AiServices` 只能绑定的单个 `streamingChatModel`，多模型必须多代理实例；
+  `maximumSize(1000)`、`expireAfterWrite(30 分钟)`（单实例最长存活）、`expireAfterAccess(10 分钟)`（空闲回收）。
+  未命中时由私有 `buildAiCodeGeneratorService` 先建 `MessageWindowChatMemory`（`id = String.valueOf(appId)`，与门面传给 `@MemoryId` 的值一致）
+  并调 `ChatHistoryService#loadChatHistoryToMemory(appId, chatMemory, maxMessages)` 从 MySQL 回灌，打 `info`（含回灌条数）后调用 `createAiCodeGeneratorService()`；
+  命中时不查库，直接沿用存储中的记忆。工厂 `@Resource` 注入 `ChatHistoryService`（其实现只依赖 `AppMapper`，无循环依赖）；与 `@Bean aiCodeGeneratorService()` 共用同一套 `chatMemoryProvider` 构建逻辑；
+  不能改用 `.chatMemory(...)`：接口方法带 `@MemoryId`，LangChain4j 会抛 `IllegalConfigurationException`（见 pitfalls P-35）
+  缓存过期或淘汰后重建代理不会丢上下文：`MessageWindowChatMemory` 无内部消息列表，`messages()` 每次从 `ChatMemoryStore` 按 id 读取
+- **测试**：`ai/AiCodeGeneratorServiceFactoryTest` 4 例（Mockito + `ReflectionTestUtils` 注入字段，不连模型 / Redis / MySQL）：同一 appId 两次获取只回灌一次且记忆 id 为 `"1001"`、不同 appId 各回灌一次、`null` appId 两个入口均抛异常且不查库、推理代理按 `reasoning:appId` 独立缓存且与标准代理不是同一实例（Bean 缺失时退回默认模型）；字段名必须与工厂实际字段一致（`openAiStreamingChatModel`），否则 `ReflectionTestUtils` 抛 `Could not find field`，且需注入 `codeFileWriteTool`（`.tools(null)` 会构建失败）
+- **工具调用**（`ai/tools/CodeFileWriteTool`）：`@Component`，单文件 `@Tool(name = "writeCodeFile")` 与批量 `@Tool(name = "writeCodeFiles")`；由 `createAiCodeGeneratorService()` 通过 `.tools(codeFileWriteTool)` 自动扫描两个方法，默认与推理代理均可调用。下表为单文件参数，批量参数见后文
+
+| 参数 | 来源 | 说明 |
+|---|---|---|
+| `@ToolMemoryId Object memoryId` | 框架注入，等于 `@MemoryId` 传入的 `String.valueOf(appId)` | **不进工具 schema**，模型看不到也无法伪造；`Long.parseLong` 失败（`default` / 空）直接拒写 |
+| `@P String filePath` | 模型填写 | 目标文件路径；绝对路径直接用，相对路径挂到本应用**唯一**输出目录下（仅 1 个候选目录时），省去一轮纠错往返 |
+| `@P String content` | 模型填写 | 文件完整内容，UTF-8 整体覆盖写入 |
+
+- **返回值**：成功为**相对项目根目录**的路径（`tmp/code_output/{bizType}_{appId}/xxx`，`\` 转 `/`）；失败为「写入失败：…」原因文本，供模型纠正后重试，不抛异常
+- **边界**：路径 `normalize` 后必须 ① 在 `AppConstant.CODE_OUTPUT_ROOT_DIR` 内 ② 首段目录名以 `_{appId}` 结尾，拦截 `..` 穿越与跨应用写入；拒绝消息会附加 `appDirHint(appId)` 列出本应用可用目录名；工具为无状态单例，与 `CodeFileSaverExecutor` 的解析落盘链路并存；提示词已在 `codegen-vue-project-system-prompt.txt` 中声明该工具（仅 Vue 模式，html / multi-file 仍走代码块解析）
+- **防幻觉兜底**（2026-12-08，同属 `createAiCodeGeneratorService()`）：`.hallucinatedToolNameStrategy(request -> ToolExecutionResultMessage.from(request, HALLUCINATED_TOOL_HINT))` 把「模型编出未注册工具名」从抛异常中断改为回传纠正指令（框架内置的 `HallucinatedToolNameStrategy` 只有 `THROW_EXCEPTION` 一个值）；`.toolArgumentsErrorHandler(ToolArgumentsErrorHandler.sendExceptionMessageToLlm())` 处理非法 JSON / 缺字段 / 类型不符的参数；`.maxToolCallingRoundTrips(30)` 限制工具轮次（2026-12-11 从 5 提高；重写和重试也占轮次，不保证 30 个文件都能完成）；`.beforeToolExecution` / `.afterToolExecution` 打印工具名、结果、`hasFailed` 与耗时，供核对「声称已写」与真实落盘是否一致。后置校验已在 3.22 门面 `verifyToolOutput` 落地（工具模式流结束时统计产物目录文件数，0 个即报失败）；仍无法识别「声称写了 10 个只落了 3 个」（见 [pitfalls.md](pitfalls.md) P-39）
+- **批量契约**：`writeCodeFiles(@ToolMemoryId Object memoryId, @P List<CodeFile> files)`，公开静态 `CodeFile` 含 `filePath` / `content`；schema 只暴露 `files` 数组及这两个字段，不暴露 `memoryId`。每批严格 3～5 项，大小不合法时整批拒绝、不写盘；每项复用单文件安全校验与覆盖写，规范化重复路径不再次覆盖。逐项返回成功路径 / 失败原因及汇总，部分失败不回滚成功项，尾批或失败项不足 3 个改用单文件工具。
+- **轮次与结束**：一次模型响应包含工具请求才计一轮，同一响应多个请求仍只计一轮；批量内 3～5 文件不分别计轮。Vue 提示词要求最小完整清单、依赖分批、只处理剩余 / 失败项、全部成功即停止；连续两次失败无法纠正则报告未完成并结束。这些是提示词规则，不是后端持久化清单或硬重试计数；最终无工具的完成说明不占工具轮。
+- **测试**：`ai/tools/CodeFileWriteToolTest` 13 例真实写盘（测试 appId `990001`，`@AfterEach` 清理目录）：原单文件 6 例；新增 7 例覆盖 schema、3～5 批量、非法大小 / memoryId、跨应用 / 穿越、规范化重复不覆盖、空项 / 空内容、I/O 失败时其他项仍成功。与工厂、门面流式和应用历史测试合计 47 例离线回归全部通过
+- **移除日志**：`removalListener` 通过 Lombok `@Slf4j` 生成的 `log` 打 `info`，内容为 `appId` + `RemovalCause`（`EXPIRED` / `SIZE` / `EXPLICIT`）；
+  该类没有继承或引入现成 logger，不标 `@Slf4j` 直接写 `log` 会编译报错
 - **流式前提**：返回 `Flux<String>` 需 `langchain4j-reactor` 依赖；SSE Controller → AppService → 门面调用流式方法，流正常结束后解析并落盘
 - **注意**：`@SystemMessage` 必须用 `fromResource` 指定文件路径，写成 `value` 会把路径字符串当提示词原文（见 pitfalls P-24）；
-  接口未标 `@AiService`，避免与工厂重复注册；未配置 `api-key` 时无 `ChatModel` Bean，工厂会导致启动失败
+  接口未标 `@AiService`，避免与工厂重复注册；未配置 `api-key` 时无 `ChatModel` Bean，工厂会导致启动失败；
+  方法一旦引入 `@MemoryId`，其余参数必须显式标注（`prompt` 用 `@UserMessage`），否则编译与启动均正常、只在代理调用时抛 `IllegalConfigurationException`（见 pitfalls P-35）
 
 ### 3.20 `HtmlCodeResult` / `MultiFileCodeResult`（结构化输出结果）
 
@@ -404,8 +486,8 @@ zh-ai-code-mpther
 ### 3.22 `AiCodeGeneratorFacade`（代码生成门面）
 
 - **路径**：`core/AiCodeGeneratorFacade.java`
-- **职责**：门面模式，组合 `AiCodeGeneratorService`（3.19，生成）、`CodeParserExecutor`（3.23，解析）与 `CodeFileSaverExecutor`（3.21，落盘），调用方传提示词、类型和应用 ID
-- **注册方式**：`@Service`，`@Resource` 注入 `AiCodeGeneratorService` 代理 Bean
+- **职责**：门面模式，组合 `AiCodeGeneratorService`（3.19，生成）、`CodeParserExecutor`（3.23，解析）与 `CodeFileSaverExecutor`（3.21，落盘），调用方传提示词、类型和应用 ID；`appId` 同时转为字符串作为对话记忆 id
+- **注册方式**：`@Service`，`@Resource` 注入 `AiCodeGeneratorServiceFactory`，每次调用用 `getAiCodeGeneratorService(appId)` 取（内部 Caffeine 缓存）后再调 `generate*`；不再直接注入 `AiCodeGeneratorService` 代理 Bean
 
 | 方法 | 可见性 | 作用 |
 |---|---|---|
@@ -413,14 +495,13 @@ zh-ai-code-mpther
 | `generateAndSaveHtmlCode(String, Long appId)` | `private` | `generateHtmlCode` → `CodeFileSaverExecutor.executeSaver(result, HTML, appId)` |
 | `generateAndSaveMultiFileCode(String, Long appId)` | `private` | `generateMultiFileCode` → `CodeFileSaverExecutor.executeSaver(result, MULTI_FILE, appId)` |
 | `generateAndSaveCodeStream(String userMessage, CodeGenTypeEnum, Long appId)` | `public` | 流式统一入口：按类型选 `generate*CodeStream`（`Supplier`，订阅时才调用），返回 `Flux<String>`（模型原始文本片段） |
-| `processCodeStream(Flux<String>, CodeGenTypeEnum, Long appId)` | `private` | 通用流处理：拼接片段，流结束后 `CodeParserExecutor` → `CodeFileSaverExecutor`，保存时透传 `appId` |
+| `processCodeStream(Flux<String>, CodeGenTypeEnum, Long appId)` | `private` | 通用流处理：拼接片段，流结束后按 `CodeGenTypeEnum.getMode()` 分派——`PARSER` 走 `CodeParserExecutor` → `CodeFileSaverExecutor`，`TOOL` 只跑 `verifyToolOutput` |
 
-- **异常**：类型为 `null` → `BizException(BAD_REQUEST, "生成类型为空")`；`appId` 为 `null` → `BAD_REQUEST`「应用 ID 为空」；`VUE_PROJECT` → `BAD_REQUEST`「不支持的生成类型」（同步 / 流式一致，
-  流式在调用时直接抛出，不经 `Flux`；参数无效时不调用模型）
-- **流式机制**：`Flux.defer` 内新建 `StringBuilder`，`doOnNext` 拼接片段，`doOnComplete` 解析并落盘；落盘在流结束时触发，不订阅则不调用模型；
-  解析 / 保存异常被 `catch` 后记 `error` 日志，不传给订阅方
-- **注意**：同步调用阻塞（实测多文件约 10 s）；流式入口由 `AppService#chatToGenCode` 接入 `GET /api/app/chat/gen/code` SSE 接口
-- **测试**：`AiCodeGeneratorFacadeTest` 真实调用 DeepSeek；`AiCodeGeneratorFacadeSaveTest` / `AiCodeGeneratorFacadeStreamTest` 用 Mockito 分别模拟同步结构化结果与流式片段，分别 7 / 9 例，不依赖模型与 api-key；验证 `{bizType}_{appId}` 目录名、同应用重复保存覆盖文件、无 HTML 代码时保留旧文件及空 `appId` 在调用模型前报错，测试 ID 每例生成以隔离已有目录
+- **异常**：类型为 `null` → `BizException(BAD_REQUEST, "生成类型为空")`；`appId` 为 `null` → `BAD_REQUEST`「应用 ID 为空」；`VUE_PROJECT` 走同步入口 → `BAD_REQUEST`「仅支持流式生成」。参数无效时不调用模型；两个入口的 `switch` 均对枚举**穷尽且无 `default`**，新增类型未处理会编译失败，不再存在「运行期才发不支持」的窗口（`AppServiceImpl` 的类型白名单已因此删除）
+- **流式机制**：`Flux.defer` 内新建 `StringBuilder`，`doOnNext` 拼接片段，结束后用 `concatWith(Mono.fromRunnable(...))` 执行落盘——**落盘异常会转为下游 `onError`**（旧写法 `doOnComplete` + `catch` 只记日志，造成「回复完整 + HTTP 200 + 磁盘无产物」的静默半成功，见 [pitfalls.md](pitfalls.md) P-40）；不订阅则不调用模型
+- **失败与正常对话的区分**：`PARSER` 回复不含代码块围栏 → 按对话处理、跳过落盘不报错；`TOOL` 仅在应用目录 `countWrittenFiles` 为 0 时抛 `BUSINESS_ERROR`「AI 未通过工具写入任何文件」（已有产物的追问轮照常通过）
+- **注意**：同步调用阻塞（实测多文件约 10 s）；流式入口由 `AppService#chatToGenCode` 接入 `GET /api/app/chat/gen/code` SSE 接口；`VUE_PROJECT` 走 `getReasoningAiCodeGeneratorService(appId)` 并将 `appOutputDir(type, appId)` 作为 `{{appDir}}` 注入
+- **测试**：`AiCodeGeneratorFacadeTest` 真实调用 DeepSeek；`AiCodeGeneratorFacadeSaveTest` / `AiCodeGeneratorFacadeStreamTest` 用 Mockito 分别模拟同步结构化结果与流式片段，分别 7 / 12 例，不依赖模型与 api-key；验证 `{bizType}_{appId}` 目录名、同应用重复保存覆盖文件、无代码块时保留旧文件及空 `appId` 在调用模型前报错，另有 Vue 零写入报 `onError`、Vue 已有产物透传并跳过解析器、Vue 同步入口拒绝三例；测试 ID 每例生成以隔离已有目录
 
 ### 3.23 代码解析器（`core/parser/CodeParser` + `*CodeHandler`，策略 + 执行器）
 
@@ -428,14 +509,16 @@ zh-ai-code-mpther
 
 | 类 / 方法 | 作用 |
 |---|---|
-| `CodeParser<T>`（接口） | `parseCode(String)`；共享 `HTML` / `CSS` / `JS` / 任意代码块正则常量 |
-| `CodeParser#extractCode(content, pattern)`（`default`） | 返回首个匹配代码块内容（`trim`），无匹配返回 `null` |
+| `CodeParser<T>`（接口） | `parseCode(String)`；共享 `HTML` / `CSS` / `JS` / 任意代码块正则常量，并按语言成对提供 `*_CODE_PATTERN`（闭合）与 `*_UNCLOSED_PATTERN`（未闭合） |
+| `CodeParser#extractCode(content, closedPattern, unclosedPattern)`（`default`） | 先用闭合正则取首个代码块（`trim`），未命中再用「未闭合」正则取剩余全文（截断兜底），两者都不中返回 `null`；`content == null` 返回 `null` |
 | `CodeParser#extractDescription(content)`（`default`） | 剥离全部代码块后的剩余文字作为 `description` |
-| `HtmlCodeHandler#parseCode` | 取首个 ```` ```html ```` 块为 `htmlCode`，无该块时整段文本作为 `htmlCode` |
-| `MultiFileCodeHandler#parseCode` | 分别取 ```` ```html ```` / ```` ```css ```` / ```` ```js ````（或 `javascript`）块，缺失字段为 `null`（css / js 落盘时写空文件；`htmlCode` 为 `null` 时不落盘） |
+| `CodeParser#describeCodeBlocks(content)`（`default`） | 诊断串 `长度=N，html=完整/未闭合(疑似截断)/缺失，css=…，js=…`，只用于日志定位，不参与解析 |
+| `HtmlCodeHandler#parseCode` | 取首个 ```` ```html ```` 块为 `htmlCode`，无该块时整段文本作为 `htmlCode`（空白时 `validateInput` 抛 `BUSINESS_ERROR`） |
+| `MultiFileCodeHandler#parseCode` | 分别取 ```` ```html ```` / ```` ```css ```` / ```` ```js ````（或 `javascript`）块，缺失字段为 `null`；`htmlCode` 为空时 `warn` 打印 `describeCodeBlocks`，`validateInput` 抛「本轮回复中没有完整的 html 代码块，已有文件未被覆盖…」 |
 | `CodeParserExecutor.executeParser(String, CodeGenTypeEnum)` | 按类型选解析器，返回 `Object`；类型为 `null` / `VUE_PROJECT` 抛 `BAD_REQUEST` |
 
-- **注意**：依赖系统提示词要求的代码块语言标记；提示词改为 JSON 输出或改语言标记时需同步调整正则（见 pitfalls P-25 第 1 点）
+- **围栏容错**（2026-12-11）：正则由 `closedBlock(language)` / `unclosedBlock(language)` 生成，形如 ```` ```[ \t]*(?:html)\b[^\n]*\r?\n([\s\S]*?)``` ````，因此 ```` ``` html ````（围栏后带空格）、```` ```html title="index.html" ````（附加属性）、`\r\n` 换行均可识别；结束围栏缺失（`max-tokens` 截断）时由 unclosed 版本取剩余全文，避免整轮解析为空
+- **注意**：依赖系统提示词要求的代码块语言标记；提示词改为 JSON 输出或改语言标记时需同步调整正则（见 pitfalls P-25 第 1 点）。`unclosedBlock` 只匹配到文本末尾，若模型在同一轮里先输出未闭合 html 再输出 css / js，兜底会把这些片段一并吞进 `htmlCode`，属截断场景的可接受退化（P-46）
 
 ### 3.24 `AppController`（`@RestController`）与 `AppService` / `AppServiceImpl`
 
@@ -444,7 +527,7 @@ zh-ai-code-mpther
 
 | 接口 | 权限 | 入参 | 返回 | 规则 |
 |---|---|---|---|---|
-| `POST /api/app/add` | `@AuthCheck` | `AppAddRequest`（`initPrompt`） | `Result<Long>` | `initPrompt` 为空 `40000`；`userId` 取当前登录用户 |
+| `POST /api/app/add` | `@AuthCheck` | `AppAddRequest`（必填 `initPrompt`，选填 `codeGenType`） | `Result<Long>` | `initPrompt` 为空或生成类型非法返回 `40000`；类型为空白默认 `multi_file`，合法值为 `html` / `multi_file` / `vue_project`；`userId` 取当前登录用户 |
 | `GET /api/app/chat/gen/code` | `@AuthCheck` | 必填 Query：`appId` / `prompt` | `Flux<ServerSentEvent<String>>`（SSE，片段为 `{"d":"..."}`，结束发 `event:done`） | `appId` 必须为正数、`prompt` 非空白；服务校验应用存在且属于当前用户 |
 | `POST /api/app/deploy` | `@AuthCheck` | JSON：`AppDeployRequest`（`appId`） | `Result<String>`（部署 URL） | ID 必须为正数，仅创建者可部署；复用部署服务复制资源并更新部署信息 |
 | `PUT /api/app/update` | `@AuthCheck` | `AppUpdateRequest`（`id` / `appName` / `cover` / `updateTime`） | `Result<Boolean>` | 至少提供一个更新字段，支持仅封面更新；不存在 `10001`，非本人 `40300` |
@@ -459,7 +542,7 @@ zh-ai-code-mpther
 
 | Service 方法 | 作用 |
 |---|---|
-| `createApp(AppAddRequest, User)` | 校验 `initPrompt`；`appName` 取 prompt 前 `DEFAULT_APP_NAME_LENGTH`（12）字，`codeGenType` 暂固定 `multi_file`，`priority` 默认 `0` |
+| `createApp(AppAddRequest, User)` | 校验 `initPrompt` 与 `codeGenType`（用 `CodeGenTypeEnum.getEnumByValue`）；`appName` 取 prompt 前 `DEFAULT_APP_NAME_LENGTH`（12）字，保存所选类型，不传 / 空白默认 `multi_file`，`priority` 默认 `0` |
 | `getAppVo(App)` | 复制字段并按 `userId` 查创建者，经 `UserService#getUserVo` 脱敏 |
 | `getAppVoList(List<App>)` | `listByIds` 一次查出全部创建者再组装，避免 N+1 |
 | `getQueryWrapper(AppQueryRequest)` | `id` / `codeGenType` / `deployKey` / `priority` / `userId` 用 `eq`，`appName` / `cover` / `initPrompt` 用 `like`；值为空不参与；默认 `createTime` 倒序 |
@@ -467,10 +550,12 @@ zh-ai-code-mpther
 | `deleteApp(Long appId)` | `@Transactional` 锁定应用记录，逻辑删除应用及全部历史，任一步失败回滚；两个删除入口统一调用 |
 | `deployApp(Long appId, User loginUser)` | 仅创建者可部署；复用或生成六位字母数字标识，把生成目录递归复制到 `tmp/code_deploy/{deployKey}/`，更新 `deployKey` / `deployedTime`，返回部署访问 URL |
 
+- **创建 Vue 应用**：`POST /api/app/add` 的 JSON 示例为 `{"initPrompt":"个人博客","codeGenType":"vue_project"}`；既有应用的类型不变，更新接口仍不开放修改类型。Vue 提示词的 `vite.config.js` 示例已补 `import { fileURLToPath, URL } from 'node:url'`。
+- **最新真实验证边界**：应用 `488958776024584192`，一次 SSE 请求 61.856 秒，4 次批量工具调用分别写 4 / 4 / 3 / 4 文件，共 4 轮、15 文件全部成功，无重写 / 失败重试，正常发 `done`；47 例相关离线回归通过。验证服务及父进程已关闭，18124 已释放。前次应用 `488952515824455680` 的 30 轮超限仍作为历史保留；未验证 npm 安装、构建或页面运行，也不保证所有需求都在 4 轮完成。证据见 `tmp/verify-batch-18124.log`、`tmp/verify-batch-sse.txt` 与 pitfalls P-42。
 - **部署规则**：源目录为 `tmp/code_output/{codeGenType}_{appId}/`，必须存在 `index.html`；新标识检查数据库及目录占用（最多 10 次），已有标识校验六位字母数字。重复部署覆盖同名文件、不嵌套源目录、不清理多余旧文件；复制或更新失败抛 `INTERNAL_SERVER_ERROR`，文件与数据库非原子操作，查重不保证多实例并发唯一性。
 - **部署访问前缀**：`AppConstant.CODE_DEPLOY_HOST = http://localhost:8123/api/static/deploy`；修改部署环境的域名、端口或 context-path 时需同步修改此常量。部署测试 `AppServiceImplDeployTest` 共 15 例，登录查询及数据库模拟、文件真实复制；MockMvc 验证 POST 入口、统一异常响应和 GET 部署资源，不加载 AOP，未启动服务或调用模型。
 - **对话生成校验**：无效应用 ID、空白提示词或非法生成类型返回 `BAD_REQUEST`，无登录用户返回 `UNAUTHORIZED`，应用不存在返回 `DATA_NOT_FOUND`，非创建者返回 `FORBIDDEN`。参数绑定先于权限切面，`@AuthCheck` 先于方法体执行；未登录时不会进入方法体校验。
-- **SSE 响应**：正常流使用 `text/event-stream`，不包 `Result`；每个片段以 `JSONUtil` 封装为 `data:{"d":"片段"}`（保留空格 / 换行），流结束追加 `event:done`（空 `data`），前端收到后应主动关闭 `EventSource` 防止自动重连；流开始前的异常由全局处理器返回 JSON `Result`（当前 HTTP 400）。已通过历史查询恢复展示，但未将历史作为 ChatMemory 输入模型。
+- **SSE 响应**：正常流使用 `text/event-stream`，不包 `Result`；每个片段以 `JSONUtil` 封装为 `data:{"d":"片段"}`（保留空格 / 换行），流结束追加 `event:done`（空 `data`），前端收到后应主动关闭 `EventSource` 防止自动重连；流开始前的异常由全局处理器返回 JSON `Result`（当前 HTTP 400）。已通过历史查询恢复展示；模型上下文另由 Redis ChatMemory 按 `appId` 窗口提供（最多 `zh.chat-memory.max-messages` 条），与 `chat_history` 的全量展示 / 监管职责不同。**流内错误通道**（2026-12-11）：`chatToGenCode` 在 `concatWith(done)` 之后接 `onErrorResume`，异常转为 `event:error`、`data:{"message":"原因"}`——`BizException` 透出其 `message`（如「本轮回复中没有完整的 html 代码块…」），其他异常统一为「生成中断，请稍后重试」；`done` 与 `error` 互斥，出错后不再追加 `done`，前端应把 `error` 与流异常关闭同等对待（P-46）。全局异常处理器同时对 SSE 响应加守卫，不再尝试写 JSON（3.8）。
 - **部署请求**：`model/dto/app/AppDeployRequest` 使用 Lombok `@Data`，仅含 `Long appId`（支持字符串或数字绑定）；Controller 校验非空且为正数，取当前登录用户后调用服务。未登录 `40100`、非创建者 `40300`、不存在应用 `10001`、未生成代码 `10003`，当前均以 HTTP 400 + JSON `Result` 返回。
 - **DTO / VO**：`AppQueryRequest extends PageQuery`，可直接以 `@ParameterObject` 绑定 Query 参数；`AppVo` 不含 `editTime` / `isDelete`，
   附带 `UserVo user`
@@ -492,9 +577,10 @@ zh-ai-code-mpther
 
 - **路径**：`src/main/java/com/zh/zhaicodempther/controller/StaticResourceController.java`
 - **职责**：预览 AI 生成的网站，`GET /api/static/{deployKey}/**` 映射到 `tmp/code_output/{deployKey}/**`（根目录取 `AppConstant.CODE_OUTPUT_ROOT_DIR`）；
-  `deployKey` 即落盘目录名 `{bizType}_{appId}`，返回 `ResponseEntity<Resource>`，不包 `Result`；无 `@AuthCheck`，任何人可访问
+  `deployKey` 即落盘目录名 `{bizType}_{appId}`，返回 `ResponseEntity<Resource>`，不包 `Result`；无 `@AuthCheck`，任何人可访问（但仍需应用存在，见下方校验说明）
 - **部署访问**：`GET /api/static/deploy/{deployKey}/**` 映射到 `tmp/code_deploy/{deployKey}/**`（根目录取 `CODE_DEPLOY_ROOT_DIR`），标识必须为六位字母数字；与生成预览分开读取，无需登录，返回部署时复制的副本。
 - **路径处理**：从 `HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE` 截取 `deployKey` 之后的部分；两种入口复用私有 `serveResource`，共享目录重定向、默认首页、越界校验及类型推断
+- **应用存在性校验**（2026-12-05 新增，仅预览入口）：`serveStaticResource` 先调私有 `isAppAvailable(deployKey)`——取目录名最后一个 `_` 之后的数字串作 `appId`，`appService.getById(appId)` 查不到（不存在或已逻辑删除，MyBatis-Flex 自动追加 `isDelete = 0`）则 404；无分隔符 / 尾部为空 / 非数字 / 溢出 `Long` / 非正数 → 直接 404 不查库；拒绝时记一条 `info`。注入用 `@Autowired` 而非 `@Resource`，避开与 `org.springframework.core.io.Resource` 的同名冲突；详见 pitfalls P-38
 
 | 请求 | 响应 |
 |---|---|
@@ -502,10 +588,13 @@ zh-ai-code-mpther
 | `/static/{deployKey}/` | 返回 `index.html` |
 | `/static/{deployKey}/style.css` 等 | 返回对应文件；`Content-Type` 由 `MediaTypeFactory` 推断，文本类追加 `charset=UTF-8` |
 | `/static/deploy/{deployKey}/`、`/style.css` 等 | 从部署目录读取对应文件；无尾 `/` 同样 301 补齐 |
+| `/static/{bizType}_{appId}` 且应用不存在 / 已删除 | 404（不读磁盘），同时记 `info`「预览被拒绝」 |
 | 文件不存在 / 规范化后越出 `{deployKey}` 目录 | 404（空 body） |
 
 - **注意**：404 由控制器直接返回，不走 `GlobalExceptionHandler`，无 JSON `Result`；编码斜杠（`%2F`）会被 Tomcat 先拒绝为 400；
-  生成预览与部署副本均无访问控制；目录、路由及访问前缀契约见 pitfalls P-30
+  生成预览与部署副本均无访问控制（不需登录）；目录、路由及访问前缀契约见 pitfalls P-30
+- **代价与边界**：预览闸门使一次页面加载（html / css / js）产生 3 次主键查询，未加缓存；部署入口 `/static/deploy/**` 未做同等校验（`deployKey` 与 `appId` 不同源）；应用删除仅逻辑删库、不清 `tmp` 目录，磁盘文件仍在
+- **测试**：`controller/StaticResourceControllerTest` 5 例，Mock `AppService` + `MockHttpServletRequest`，不读 `tmp` 真实文件（应用存在用例走 301 分支）
 
 ### 3.27 `FileController` 与 `FileUploadService`（图片上传）
 
@@ -536,6 +625,7 @@ zh-ai-code-mpther
 | `getQueryWrapper(ChatHistoryQueryRequest)` | 受控筛选、校验类型及时间范围，固定 `createTime DESC, id DESC` |
 | `getChatHistoryVoList(List<ChatHistory>)` | BeanUtil 复制至 VO，空列表返回空集合 |
 | `removeByAppId(Long)` | 关联逻辑删除，零条也成功；由持有应用行锁的应用删除事务调用 |
+| `loadChatHistoryToMemory(long appId, MessageWindowChatMemory, int maxCount)` | 从 MySQL 回灌记忆：查 `createTime DESC, id DESC` 的最近 `maxCount+1` 条 → 丢弃最新 1 条（当前用户消息已入库）→ 反转为老到新 → `chatMemory.clear()`（同时删 `ChatMemoryStore` 中该 id 存量）→ 按时间正序 `add` → 返回加载条数；参数非法或 `RuntimeException` 均 warn 后返回 0，空消息 / 未知类型 / `AI_ERROR` 跳过；由 `AiCodeGeneratorServiceFactory#buildAiCodeGeneratorService` 在 Caffeine 未命中时调用（3.19） |
 
 - **流式持久化**：`AppServiceImpl` 每次订阅独立缓冲，先提交 `user`，完成时提交完整 `ai`；异常 / 空回复 / 取消用 `ai_error` 保留片段和错误说明，第三方详细异常仅进日志。失败记录自身保存失败时记录日志并保留原异常；数据库不可用、进程崩溃或应用已删除时不保证补写错误记录。
 - **边界**：移除旧 `save` / `remove` / `update` / `list` / `getInfo` / `page` 六个路由，不开放手工修改历史。查询不自动生成代码；只允许创建者在成功查询为空后发送初始化提示词。历史展示不等于模型 ChatMemory；门面文件保存异常仍按原契约记日志。
@@ -553,6 +643,10 @@ zh-ai-code-mpther
 | `spring.servlet.multipart.max-request-size` | `6MB` | multipart 请求总大小上限，预留表单开销 |
 | `zh.upload.directory` | `./tmp/uploads` | 图片本地保存目录，相对于启动工作目录 |
 | `zh.upload.base-url` | 空 | 留空取请求访问前缀；反向代理可指定 `https://example.com/api` |
+| `zh.chat-memory.key-prefix` | `chat:memory:` | 对话记忆 key 前缀，实际 key 为前缀 + `memoryId`，不能为空白 |
+| `zh.chat-memory.ttl` | `3600` | 记忆过期秒数，`0` 表示不过期；负数在 Bean 创建阶段报错 |
+| `zh.chat-memory.max-messages` | `80` | 单个记忆窗口保留的消息条数，与工厂默认值一致；保留需求与工具进度以减少重复写入，不是 token / 字节限制，扩大窗口可能增加输入成本 |
+| `zh.chat-memory.store-type` | `STRING` | `RedisChatMemoryStore` 存储结构；`JSON` 需 Redis 加载 RedisJSON 模块（P-34） |
 | `server.port` | `8123` | 服务端口 |
 | `server.servlet.context-path` | `/api` | **所有路径前缀，文档地址也因此带 `/api`** |
 | `springdoc.group-configs[0]` | `group=default`、`paths-to-match=/**`、`packages-to-scan=...controller` | yml 中声明的分组（与 `Knife4jConfig.allApi()` 的「全部接口」分组共存，文档里会看到两个分组） |
@@ -574,6 +668,21 @@ zh-ai-code-mpther
 | `langchain4j.open-ai.chat-model.response-format` | `json_object` | 请求体带 `response_format: {type: json_object}`，接口层保证输出合法 JSON（结构化输出用） |
 | `langchain4j.open-ai.chat-model.strict-json-schema` | `true` | 仅 `response-format: json_schema` 时生效，配合 `json_object` 无效果 |
 | `langchain4j.open-ai.streaming-chat-model.*` | 同 `chat-model`（不含 `response-format` / `strict-json-schema`），另有 `max-retries: 5` | 流式模型 `StreamingChatModel`，供 `*Stream` 方法使用；不配 `response-format`，流式输出原始文本 |
+| `langchain4j.open-ai.streaming-chat-model.custom-parameters.thinking.type` | `disabled` | 关闭流式默认思考模式，避免思维链耗尽 `max-tokens` 致内容为空（pitfalls P-33） |
+| `zh.reasoning-chat-model.enabled` | `false` | `ReasoningStreamingChatModelConfig` 启用开关；`true` 才注册推理模型 Bean |
+| `zh.reasoning-chat-model.model-name` | `deepseek-reasoner` | 推理模型名，可换 `deepseek-chat` + 思考开关 |
+| `zh.reasoning-chat-model.max-tokens` | `16384` | 为思维链预留的输出额度（P-33） |
+| `zh.reasoning-chat-model.reasoning-effort` | 空 | 非空才下发 `reasoning_effort`（`low`/`medium`/`high`），留空用模型默认 |
+| `zh.reasoning-chat-model.return-thinking` / `send-thinking` | `true` | 是否保留 / 多轮回传 `reasoning_content` |
+| `zh.reasoning-chat-model.timeout-seconds` | `120` | 流式请求超时秒数（Builder 无 max-retries） |
+| `zh.reasoning-chat-model.base-url` / `api-key` | 留空回退 | 未设时回退到 `langchain4j.open-ai.streaming-chat-model.*` |
+| `zh.reasoning-chat-model.temperature` | `1.0` | 采样温度 |
+| `zh.reasoning-chat-model.log-requests` / `log-responses` | `true` | 推理模型请求 / 响应日志 |
+| `spring.data.redis.host` | `${REDIS_HOST:localhost}` | 仅 `application-local.yml`；通用 Jedis 客户端主机，也是 `RedisConfig` 启用条件 |
+| `spring.data.redis.port` | `${REDIS_PORT:6379}` | Redis 端口 |
+| `spring.data.redis.password` | `${REDIS_PASSWORD:}` | 默认为空，即无密码；有密码时设置环境变量 |
+| `spring.data.redis.database` | `${REDIS_DATABASE:0}` | Redis 逻辑数据库编号 |
+| `spring.data.redis.timeout` | `${REDIS_TIMEOUT:2000}` | 正整数，单位毫秒，同时作为 Jedis 连接与读写超时；当前配置类不接受 `2s` 等 Duration 字符串 |
 
 **不存在的配置**：`knife4j.*`（当前为纯 UI 模式，写了也不生效，见 pitfalls P-02）
 
@@ -597,7 +706,7 @@ zh-ai-code-mpther
 | 应用（用户）        | `POST /api/app/add`、`PUT /api/app/update`、`DELETE /api/app/delete/{id}`、`GET /api/app/get/vo/{id}`、`/api/app/my/list/page/vo`、`/api/app/good/list/page/vo`（需登录，分页每页最多 20） |
 | 应用（管理员）       | `DELETE /api/app/admin/delete/{id}`、`PUT /api/app/admin/update`、`GET /api/app/admin/list/page/vo`、`/api/app/admin/get/vo/{id}`（需 admin） |
 | 应用代码生成（SSE） | `GET http://localhost:8123/api/app/chat/gen/code?appId=应用ID&prompt=提示词`（需登录、本人应用；提示词需 URL 编码） |
-| 生成网站预览 | `GET http://localhost:8123/api/static/{bizType}_{appId}/`（如 `/api/static/multi_file_123/`，无需登录） |
+| 生成网站预览 | `GET http://localhost:8123/api/static/{bizType}_{appId}/`（如 `/api/static/multi_file_123/`，无需登录；应用不存在或已删除返回 404） |
 | 应用部署 | `POST http://localhost:8123/api/app/deploy`，body `{"appId":"应用ID"}`（需登录及本人应用，返回 `Result<String>`） |
 | 已部署网站 | `GET http://localhost:8123/api/static/deploy/{deployKey}/`（六位字母数字，无需登录；URL 由部署接口返回） |
 | 图片上传 | `POST http://localhost:8123/api/file/upload`，multipart 字段 `file`（需登录，PNG / JPEG ≤ 5MB，返回 URL） |
@@ -624,6 +733,8 @@ zh-ai-code-mpther
 | `langchain4j-open-ai-spring-boot4-starter` | `${langchain4j.version}` = 1.23.0-beta33 | compile | OpenAI 兼容协议模型自动配置（传递 `langchain4j-open-ai:1.23.0`、`langchain4j-core`、Boot 4 RestClient HTTP 客户端）；未配置 `langchain4j.open-ai.*` 时不创建模型 Bean |
 | `langchain4j-spring-boot4-starter`    | `${langchain4j.version}` = 1.23.0-beta33 | compile | 声明式 `@AiService` 自动配置，传递 `langchain4j:1.23.0` 核心                                     |
 | `langchain4j-reactor`                 | `${langchain4j.version}` = 1.23.0-beta33 | compile | Reactor 适配，AI Service 方法可返回 `Flux<String>`（流式输出）                                     |
+| `langchain4j-community-redis` | `${langchain4j.version}` = 1.23.0-beta33 | compile | Redis 集成，传递引入 Jedis；提供 `RedisChatMemoryStore`（3.15.2 已注册）与 `RedisEmbeddingStore`（未创建） |
+| `caffeine` | 3.2.4（parent 管理） | compile | Java 本地（进程内）缓存；当前用于 `AiCodeGeneratorServiceFactory` 的 AI 服务实例缓存（1000 个 / 写后 30 分钟 / 访问后 10 分钟），直接 `Caffeine.newBuilder()` 构建，未引入 `spring-boot-starter-cache`，`@Cacheable` / `CacheManager` 不可用 |
 
 ## 七、构建环境约定（本机）
 
@@ -647,5 +758,6 @@ $env:JAVA_HOME='D:\Java\jdk21'
 
 - `HealthController.check()` 改为 `public` 并返回 `Result.ok("ok")`
 - 确定错误码与 HTTP 状态的映射方案（当前全部 400，见 pitfalls P-16）
-- 业务层：User / App / ChatHistory 已按受控查询与统一响应打通；ChatMemory 尚未接入，持久化历史目前用于展示与监管
+- 业务层：User / App / ChatHistory 已按受控查询与统一响应打通；`RedisChatMemoryStore` 已接入 `ChatMemory`（`@MemoryId` 取 `appId`），`ChatHistoryServiceImpl#loadChatHistoryToMemory` 在 AI 服务实例缓存未命中时从 MySQL 回灌最近 `max-messages` 条历史，持久化历史与模型上下文已打通
+- 静态预览已按目录尾部 `appId` 校验应用存在性（P-38）；部署入口 `/api/static/deploy/{deployKey}/**` 尚未反查 `app.deployKey`，删除应用时也不清理 `tmp` 目录，如需彻底收敛需补部署入口校验或物理清理
 - 鉴权方案（若引入 JWT，需在 `Knife4jConfig` 增补 `SecurityScheme`）

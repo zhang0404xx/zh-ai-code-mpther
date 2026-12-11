@@ -1,9 +1,12 @@
 package com.zh.zhaicodempther.controller;
 
 import com.zh.zhaicodempther.constant.AppConstant;
+import com.zh.zhaicodempther.service.AppService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
@@ -31,13 +34,26 @@ import java.nio.file.Paths;
  * <p>
  * 访问目录时默认返回 {@code index.html}；目录地址未以 {@code /} 结尾时 301 重定向补齐，
  * 保证页面中 {@code style.css}、{@code script.js} 等相对路径能正确解析。
+ * <p>
+ * 预览接口会先按目录名尾部的 appId 查库校验：应用不存在或已逻辑删除时直接返回 404，
+ * 避免删除应用后 {@code tmp} 目录里的文件仍能被访问（删除只逻辑删库、不清理磁盘）。
  *
  * @author zh
  */
+@Slf4j
 @Tag(name = "静态资源", description = "AI 生成网站的预览与部署访问")
 @RestController
 @RequestMapping("/static")
 public class StaticResourceController {
+
+    /**
+     * 应用查询服务，用于校验预览目录对应的应用是否仍存在。
+     * <p>
+     * 此处用 {@code @Autowired} 而非项目其他类的 {@code @Resource}，
+     * 因为本类已导入 {@code org.springframework.core.io.Resource}，两者同名会冲突。
+     */
+    @Autowired
+    private AppService appService;
 
     /**
      * 预览根目录：tmp/code_output
@@ -59,12 +75,43 @@ public class StaticResourceController {
      *
      * @param deployKey 生成目录名，如 html_123
      * @param request   请求，用于获取 deployKey 之后的资源路径
-     * @return 文件资源；不存在返回 404，目录未以 / 结尾返回 301
+     * @return 文件资源；应用不存在或已删除返回 404，文件不存在返回 404，目录未以 / 结尾返回 301
      */
     @Operation(summary = "访问生成网站的静态资源")
     @GetMapping("/{deployKey}/**")
     public ResponseEntity<Resource> serveStaticResource(@PathVariable String deployKey, HttpServletRequest request) {
+        if (!isAppAvailable(deployKey)) {
+            log.info("预览被拒绝，应用不存在或已删除，deployKey: {}", deployKey);
+            return ResponseEntity.notFound().build();
+        }
         return serveResource(PREVIEW_ROOT_DIR, deployKey, "/static/" + deployKey, request);
+    }
+
+    /**
+     * 校验预览目录对应的应用是否存在且未删除
+     * <p>
+     * deployKey 由生成端按 {@code {codeGenType}_{appId}} 拼接（如 {@code multi_file_486082676302921728}），
+     * 取最后一个下划线之后的数字串作为 appId；解析不出合法 appId 时视为不可访问，不查库。
+     * {@code getById} 会由 MyBatis-Flex 自动追加 {@code isDelete = 0} 条件，逻辑删除的应用查不到。
+     *
+     * @param deployKey 生成目录名
+     * @return 应用存在且未删除返回 true
+     */
+    private boolean isAppAvailable(String deployKey) {
+        int separatorIdx = deployKey.lastIndexOf('_');
+        if (separatorIdx < 0 || separatorIdx == deployKey.length() - 1) {
+            return false;
+        }
+        long appId;
+        try {
+            appId = Long.parseLong(deployKey.substring(separatorIdx + 1));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        if (appId <= 0) {
+            return false;
+        }
+        return appService.getById(appId) != null;
     }
 
     /**

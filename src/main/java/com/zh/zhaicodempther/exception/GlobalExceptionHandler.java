@@ -2,6 +2,7 @@ package com.zh.zhaicodempther.exception;
 
 import com.zh.zhaicodempther.common.Result;
 import io.swagger.v3.oas.annotations.Hidden;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -127,12 +128,29 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 兜底处理：未预期的异常，记录完整堆栈
+     * 兜底处理：未预期的异常，记录完整堆栈。
+     * 流式响应已锁定 text/event-stream 时不再尝试写 JSON（没有转换器能写出），
+     * 返回 null 只标记请求已处理，避免二次异常刷屏，失败原因由流内 error 事件告知前端
      */
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<Result<Void>> handleException(Exception e) {
+    public ResponseEntity<Result<Void>> handleException(Exception e, HttpServletResponse response) {
+        if (isEventStreamResponse(response)) {
+            log.error("流式响应已锁定 text/event-stream，跳过 JSON 错误体", e);
+            if (!response.isCommitted()) {
+                response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            }
+            return null;
+        }
         log.error("系统异常", e);
         return build(ErrorCode.INTERNAL_SERVER_ERROR);
+    }
+
+    /**
+     * 响应是否已进入 SSE 语义：已提交，或 Content-Type 已被固定为 text/event-stream
+     */
+    private boolean isEventStreamResponse(HttpServletResponse response) {
+        return response != null && (response.isCommitted()
+                || MediaType.TEXT_EVENT_STREAM_VALUE.equals(response.getContentType()));
     }
 
     /**

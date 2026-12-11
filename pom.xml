@@ -118,6 +118,17 @@
             <artifactId>langchain4j-reactor</artifactId>
             <version>${langchain4j.version}</version>
         </dependency>
+        <!-- LangChain4j Redis 向量存储集成（1.0.0-beta1 起迁移至 community 模块） -->
+        <dependency>
+            <groupId>dev.langchain4j</groupId>
+            <artifactId>langchain4j-community-redis</artifactId>
+            <version>${langchain4j.version}</version>
+        </dependency>
+        <!-- 本地缓存：Caffeine 高性能进程内缓存（版本由 spring-boot-starter-parent 统一管理） -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
     </dependencies>
 
     <build>

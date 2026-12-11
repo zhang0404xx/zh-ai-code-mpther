@@ -35,6 +35,28 @@ zh:
   upload:
     directory: ./tmp/uploads
     base-url: ''
+  # Redis 对话记忆，由 RedisChatMemoryStoreConfig 注入；key 为 key-prefix + memoryId（当前 memoryId 取 appId 字符串）
+  # ttl 单位秒，0 表示不过期；store-type 用 STRING，JSON 需 Redis 加载 RedisJSON 模块
+  chat-memory:
+    key-prefix: 'chat:memory:'
+    ttl: 3600
+    store-type: STRING
+    # 保留需求与工具写入进度，减少过早遗忘导致的重复覆盖；按消息条数而非 token 限制，扩大窗口会增加输入成本
+    max-messages: 80
+  # DeepSeek 深度推理流式模型，由 ReasoningStreamingChatModelConfig 注入；enabled=true 才注册 Bean
+  # base-url / api-key 留空时回退到 langchain4j.open-ai.streaming-chat-model.*，密钥建议走环境变量 DEEPSEEK_API_KEY
+  # 思维链与最终内容共用 max-tokens（见 pitfalls P-33），故默认放大额度；reasoning-effort 留空则用模型默认思考深度
+  reasoning-chat-model:
+    enabled: false
+    model-name: deepseek-reasoner
+    temperature: 1.0
+    max-tokens: 16384
+    reasoning-effort: ''
+    return-thinking: true
+    send-thinking: true
+    timeout-seconds: 120
+    log-requests: true
+    log-responses: true
   api-doc:
     title: zh-ai-code-mpther 接口文档
     description: 基于 Spring Boot + Knife4j 的在线接口文档

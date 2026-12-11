@@ -15,5 +15,10 @@ public class AppAddRequest implements Serializable {
      */
     private String initPrompt;
 
+    /**
+     * 代码生成类型（选填）：html / multi_file / vue_project，不传默认 multi_file
+     */
+    private String codeGenType;
+
     private static final long serialVersionUID = 1L;
 }

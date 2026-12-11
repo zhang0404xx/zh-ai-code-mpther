@@ -4,6 +4,7 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.zh.zhaicodempther.core.AiCodeGeneratorFacade;
 import com.zh.zhaicodempther.exception.BizException;
 import com.zh.zhaicodempther.exception.ErrorCode;
+import com.zh.zhaicodempther.model.dto.app.AppAddRequest;
 import com.zh.zhaicodempther.model.entity.App;
 import com.zh.zhaicodempther.model.entity.User;
 import com.zh.zhaicodempther.model.enums.ChatHistoryMessageTypeEnum;
@@ -50,6 +51,59 @@ class AppServiceImplChatHistoryTest {
     void setUp() {
         ReflectionTestUtils.setField(service, "chatHistoryService", historyService);
         ReflectionTestUtils.setField(service, "aiCodeGeneratorFacade", facade);
+    }
+
+    @Test
+    void createApp_missingOrBlankType_defaultsToMultiFile() {
+        doAnswer(invocation -> {
+            App saved = invocation.getArgument(0);
+            saved.setId(100L);
+            return true;
+        }).when(service).save(any(App.class));
+        for (String value : new String[]{null, "", "  "}) {
+            AppAddRequest request = new AppAddRequest();
+            request.setInitPrompt(PROMPT);
+            request.setCodeGenType(value);
+            assertEquals(100L, service.createApp(request, owner));
+        }
+        ArgumentCaptor<App> saved = ArgumentCaptor.forClass(App.class);
+        verify(service, times(3)).save(saved.capture());
+        for (App created : saved.getAllValues()) {
+            assertEquals("multi_file", created.getCodeGenType());
+            assertEquals(owner.getId(), created.getUserId());
+        }
+    }
+
+    @Test
+    void createApp_allEnumTypes_arePersisted() {
+        doAnswer(invocation -> {
+            App saved = invocation.getArgument(0);
+            saved.setId(100L);
+            return true;
+        }).when(service).save(any(App.class));
+        for (CodeGenTypeEnum type : CodeGenTypeEnum.values()) {
+            AppAddRequest request = new AppAddRequest();
+            request.setInitPrompt(PROMPT);
+            request.setCodeGenType(type.getValue());
+            assertEquals(100L, service.createApp(request, owner));
+        }
+        ArgumentCaptor<App> saved = ArgumentCaptor.forClass(App.class);
+        verify(service, times(CodeGenTypeEnum.values().length)).save(saved.capture());
+        assertEquals(java.util.Arrays.stream(CodeGenTypeEnum.values()).map(CodeGenTypeEnum::getValue).toList(),
+                saved.getAllValues().stream().map(App::getCodeGenType).toList());
+    }
+
+    @Test
+    void createApp_invalidTypeOrBlankPrompt_doesNotSave() {
+        AppAddRequest request = new AppAddRequest();
+        request.setInitPrompt(PROMPT);
+        request.setCodeGenType("react");
+        assertError(ErrorCode.BAD_REQUEST, () -> service.createApp(request, owner));
+        request.setCodeGenType("vue_project");
+        request.setInitPrompt("  ");
+        assertError(ErrorCode.BAD_REQUEST, () -> service.createApp(request, owner));
+        verify(service, never()).save(any(App.class));
+        verifyNoInteractions(historyService, facade);
     }
 
     @Test
@@ -181,9 +235,24 @@ class AppServiceImplChatHistoryTest {
         stubApp();
         User admin = User.builder().id(2L).userRole("admin").build();
         assertError(ErrorCode.FORBIDDEN, () -> service.chatToGenCode(100L, PROMPT, admin));
-        app.setCodeGenType("vue_project");
+        app.setCodeGenType("unknown_type");
         assertError(ErrorCode.BAD_REQUEST, () -> service.chatToGenCode(100L, PROMPT, owner));
         verifyNoInteractions(historyService, facade);
+    }
+
+    @Test
+    void vueProject_noLongerBlockedBeforeReachingFacade() {
+        stubApp();
+        app.setCodeGenType("vue_project");
+        when(facade.generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.VUE_PROJECT, 100L))
+                .thenReturn(Flux.just("已生成"));
+
+        service.chatToGenCode(100L, PROMPT, owner).blockLast(TIMEOUT);
+
+        // 白名单已删除：Vue 请求要能走到门面，产物校验由门面按 OutputMode 负责
+        verify(facade).generateAndSaveCodeStream(PROMPT, CodeGenTypeEnum.VUE_PROJECT, 100L);
+        verify(historyService).addChatMessage(100L, PROMPT, ChatHistoryMessageTypeEnum.USER, 1L);
+        verify(historyService).addChatMessage(100L, "已生成", ChatHistoryMessageTypeEnum.AI, 1L);
     }
 
     @Test

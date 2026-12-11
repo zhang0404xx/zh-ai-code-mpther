@@ -17,12 +17,12 @@ import com.zh.zhaicodempther.model.enums.CodeGenTypeEnum;
 public class HtmlCodeHandler extends CodeFileSaverTemplate<HtmlCodeResult> implements CodeParser<HtmlCodeResult> {
 
     /**
-     * 解析单文件 html 代码，没有 html 代码块时把整段文本当作 html
+     * 解析单文件 html 代码，没有 html 代码块时把整段文本当作 html；围栏未闭合（截断）时取起始围栏之后的内容
      */
     @Override
     public HtmlCodeResult parseCode(String codeContent) {
         HtmlCodeResult result = new HtmlCodeResult();
-        String htmlCode = extractCode(codeContent, HTML_CODE_PATTERN);
+        String htmlCode = extractCode(codeContent, HTML_CODE_PATTERN, HTML_UNCLOSED_PATTERN);
         result.setHtmlCode(htmlCode != null ? htmlCode : codeContent.trim());
         result.setDescription(extractDescription(codeContent));
         return result;
@@ -34,7 +34,8 @@ public class HtmlCodeHandler extends CodeFileSaverTemplate<HtmlCodeResult> imple
     @Override
     protected void validateInput(HtmlCodeResult result) {
         super.validateInput(result);
-        ThrowUtils.throwIf(StrUtil.isBlank(result.getHtmlCode()), ErrorCode.BUSINESS_ERROR, "HTML 代码为空，跳过保存");
+        ThrowUtils.throwIf(StrUtil.isBlank(result.getHtmlCode()), ErrorCode.BUSINESS_ERROR,
+                "本轮回复中没有可用的 html 代码块，已有文件未被覆盖，请重试");
     }
 
     @Override
